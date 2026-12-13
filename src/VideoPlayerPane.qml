@@ -13,6 +13,7 @@ Rectangle {
     property double startSec: 0.0
     property bool rightToLeft: false
     property bool activePlayback: false
+    property real wheelAccum: 0.0
 
     signal closeRequested()
 
@@ -20,6 +21,13 @@ Rectangle {
     border.color: theme.colors.selection || theme.foreground
     border.width: 1
     radius: theme.radius
+
+    function seekBySeconds(deltaSec) {
+        if (!player.seekable || player.duration <= 0)
+            return
+        const target = Math.max(0, Math.min(player.duration, player.position + Math.round(deltaSec * 1000)))
+        player.position = target
+    }
 
     onActivePlaybackChanged: {
         if (activePlayback && filePath.length > 0) {
@@ -107,6 +115,30 @@ Rectangle {
             VideoOutput {
                 id: videoOut
                 anchors.fill: parent
+            }
+
+            // Mouse wheel over the video: wheel down = +10s, wheel up = -10s.
+            // Accumulates angleDelta to 120 so high-res mice (MX Master 3) step cleanly.
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: function(event) {
+                    if (event.angleDelta.y === 0)
+                        return
+                    if ((root.wheelAccum > 0 && event.angleDelta.y < 0) ||
+                        (root.wheelAccum < 0 && event.angleDelta.y > 0)) {
+                        root.wheelAccum = 0
+                    }
+                    root.wheelAccum += event.angleDelta.y
+                    while (root.wheelAccum <= -120) {
+                        root.wheelAccum += 120
+                        root.seekBySeconds(10)
+                    }
+                    while (root.wheelAccum >= 120) {
+                        root.wheelAccum -= 120
+                        root.seekBySeconds(-10)
+                    }
+                    event.accepted = true
+                }
             }
         }
 

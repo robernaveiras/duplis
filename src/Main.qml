@@ -88,6 +88,27 @@ ApplicationWindow {
         playerPopup.open()
     }
 
+    // Boosts mouse wheel scrolling speed across Flickables/ListViews (especially
+    // noticeable on Wayland with high-resolution mice like the Logitech MX Master 3).
+    function scrollByWheel(flickable, event, pxPerNotch) {
+        if (!flickable || flickable.contentHeight <= flickable.height) {
+            event.accepted = false
+            return
+        }
+        const maxY = Math.max(0, flickable.contentHeight - flickable.height)
+        let dy = 0
+        if (event.pixelDelta && event.pixelDelta.y !== 0)
+            dy = -event.pixelDelta.y * 2.6
+        else if (event.angleDelta && event.angleDelta.y !== 0)
+            dy = -(event.angleDelta.y / 120.0) * pxPerNotch
+        if (dy === 0) {
+            event.accepted = false
+            return
+        }
+        flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY + dy))
+        event.accepted = true
+    }
+
     // Keyboard shortcuts (window-scoped, disabled while dialogs/popups are open).
     Shortcut {
         sequence: "Ctrl+O"
@@ -254,10 +275,18 @@ ApplicationWindow {
                     }
 
                     ScrollView {
+                        id: setupScroll
                         anchors.fill: parent
                         anchors.margins: 28
                         contentWidth: availableWidth
                         clip: true
+
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: function(event) {
+                                win.scrollByWheel(setupScroll.contentItem, event, 240)
+                            }
+                        }
 
                         ColumnLayout {
                             width: Math.min(parent.width, 760)
@@ -397,6 +426,14 @@ ApplicationWindow {
                                             clip: true
                                             model: backend.folders
                                             spacing: 4
+                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                            WheelHandler {
+                                                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                                onWheel: function(event) {
+                                                    win.scrollByWheel(folderListView, event, 200)
+                                                }
+                                            }
 
                                             delegate: Rectangle {
                                                 required property int index
@@ -743,6 +780,14 @@ ApplicationWindow {
                                     model: backend.groups
                                     spacing: 4
                                     currentIndex: backend.currentGroupIndex
+                                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                    WheelHandler {
+                                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                        onWheel: function(event) {
+                                            win.scrollByWheel(groupList, event, 240)
+                                        }
+                                    }
 
                                     delegate: Rectangle {
                                         required property int index
@@ -889,6 +934,14 @@ ApplicationWindow {
                                         spacing: 8
                                         model: backend.currentEntries
                                         currentIndex: backend.currentEntryIndex
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                        WheelHandler {
+                                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                            onWheel: function(event) {
+                                                win.scrollByWheel(entryList, event, 260)
+                                            }
+                                        }
 
                                         delegate: Rectangle {
                                             required property int index
@@ -957,9 +1010,8 @@ ApplicationWindow {
                                                         }
                                                     }
 
-                                                    // Duplicate similarity badge.
+                                                    // Similarity badge shown on every video in the group.
                                                     Rectangle {
-                                                        visible: !modelData.isBest
                                                         implicitWidth: dupSimLbl.implicitWidth + 14
                                                         implicitHeight: 22
                                                         radius: Math.min(4, theme.radius)

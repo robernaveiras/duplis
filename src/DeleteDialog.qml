@@ -79,6 +79,23 @@ Dialog {
                 clip: true
                 model: backend.selectedPaths
                 spacing: 4
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: function(event) {
+                        if (fileList.contentHeight <= fileList.height) {
+                            event.accepted = false
+                            return
+                        }
+                        const maxY = Math.max(0, fileList.contentHeight - fileList.height)
+                        const dy = (event.pixelDelta && event.pixelDelta.y !== 0)
+                            ? -event.pixelDelta.y * 2.6
+                            : -(event.angleDelta.y / 120.0) * 200
+                        fileList.contentY = Math.max(0, Math.min(maxY, fileList.contentY + dy))
+                        event.accepted = true
+                    }
+                }
 
                 delegate: Label {
                     required property string modelData

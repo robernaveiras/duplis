@@ -147,6 +147,10 @@ void rankGroup(DuplicateGroup &group) {
     }
     group.reclaimableBytes = reclaim;
     group.maxSimilarity = maxSim;
+    // Reflect the group's highest match percentage on the Best-to-keep reference
+    // as well so every video in the group displays a truthful similarity badge.
+    if (maxSim > 0.0)
+        group.entries[0].similarity = maxSim;
 }
 
 void applySelectionRule(DuplicateGroup &group, SelectionRule rule) {
