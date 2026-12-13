@@ -408,6 +408,44 @@ private slots:
         QVERIFY(sawMirrored);
     }
 
+    void detectsLongVideosWithDifferentGopsViaFastKeyframePath() {
+        QTemporaryDir dir;
+        const QString longA = dir.filePath("long_gop2s.mp4");
+        const QString longB = dir.filePath("long_gop4s_trimmed.mp4");
+
+        // 100-second video (> 90s threshold) with 2-second keyframes (GOP=50 at 25 fps).
+        QVERIFY(runFfmpeg({
+            "-f", "lavfi", "-i", "testsrc2=duration=100:size=320x180:rate=25",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "50",
+            "-pix_fmt", "yuv420p", "-an", longA,
+        }));
+        // Re-encoded copy with DIFFERENT keyframe spacing (GOP=100 = 4s) and cut at 65s.
+        QVERIFY(runFfmpeg({
+            "-i", longA, "-t", "65",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-g", "100",
+            "-an", longB,
+        }));
+
+        ScanOptions opts;
+        opts.folders = {dir.path()};
+        opts.minFileSizeBytes = 0;
+        opts.minSimilarityPercent = 75;
+        opts.useGpu = false;
+        opts.useAudio = false;
+        opts.useAi = false;
+        opts.cachePath = dir.filePath("cache.db");
+
+        const ScanResult res = Scanner::scanBlocking(opts);
+        QVERIFY2(res.error.isEmpty(), qPrintable(res.error));
+        QCOMPARE(res.groups.size(), 1);
+        QCOMPARE(res.groups[0].entries.size(), 2);
+        QVERIFY(res.groups[0].entries[0].isBest);
+        QVERIFY(res.groups[0].entries[0].info.path.endsWith("long_gop2s.mp4"));
+        QCOMPARE(res.groups[0].entries[1].matchKind, MatchKind::Partial);
+        QVERIFY2(res.groups[0].entries[1].similarity >= 80.0,
+                 qPrintable(QString("Long keyframe match similarity too low: %1").arg(res.groups[0].entries[1].similarity)));
+    }
+
     void audioFingerprintRescuesHeavilyAlteredVisuals() {
         QTemporaryDir dir;
         const QString orig = dir.filePath("orig_audio.mp4");

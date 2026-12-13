@@ -141,17 +141,31 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
     std::atomic<int> failedCount{0};
     QMutex progressMutex;
 
+    // Hybrid GPU + CPU worker pool: dedicate 2 NVDEC slots per NVIDIA GPU AND
+    // parallel CPU workers so all GPUs and all CPU cores work simultaneously.
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+    const int cpuCores = hwThreads > 0 ? hwThreads : 4;
     const int gpuCount = static_cast<int>(hw.gpuNames.size());
-    const int workerCount = std::clamp(hwThreads > 0 ? hwThreads : 4, 2,
-                                       useGpu ? std::min(6, std::max(2, gpuCount * 3)) : 6);
-    const int actualWorkers = std::min(workerCount, static_cast<int>(files.size()));
+    QVector<int> workerGpuSlots;
+    if (useGpu && gpuCount > 0) {
+        const int gpuWorkers = std::min(6, gpuCount * 2);
+        for (int g = 0; g < gpuWorkers; ++g)
+            workerGpuSlots.append(g % gpuCount);
+        const int cpuWorkers = std::clamp(cpuCores - 2, 2, 6);
+        for (int c = 0; c < cpuWorkers; ++c)
+            workerGpuSlots.append(-1);
+    } else {
+        const int cpuWorkers = std::clamp(cpuCores, 2, 8);
+        for (int c = 0; c < cpuWorkers; ++c)
+            workerGpuSlots.append(-1);
+    }
 
+    const int actualWorkers = std::min(static_cast<int>(workerGpuSlots.size()), static_cast<int>(files.size()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(actualWorkers));
 
     for (int w = 0; w < actualWorkers; ++w) {
-        const int gpuIndex = useGpu ? (w % hw.gpuNames.size()) : -1;
+        const int gpuIndex = workerGpuSlots[w];
         workers.emplace_back([&, gpuIndex]() {
             while (true) {
                 if (cancelled && cancelled->load(std::memory_order_relaxed))

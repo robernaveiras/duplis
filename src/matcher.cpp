@@ -5,10 +5,12 @@
 #include "scorer.h"
 
 #include <QHash>
+#include <QMutex>
 #include <QSet>
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -169,12 +171,18 @@ VisualResult alignVisualDirection(const VideoInfo &a, const VideoInfo &b, bool m
     const double effB = std::max(0.5, effectiveDur(b));
     const double minDur = std::min(effA, effB);
     const double maxDur = std::max(effA, effB);
-    const double stepB = (b.frames.size() >= 2)
-                             ? std::max(0.25, b.frames[1].timestampSec - b.frames[0].timestampSec)
-                             : 1.0;
-    const double searchRadius = std::max(1.25, stepB * 1.5);
+    const double avgStepA = (a.frames.size() >= 2)
+                                ? std::max(0.25, (a.frames.last().timestampSec - a.frames.first().timestampSec) / (a.frames.size() - 1))
+                                : 1.0;
+    const double avgStepB = (b.frames.size() >= 2)
+                                ? std::max(0.25, (b.frames.last().timestampSec - b.frames.first().timestampSec) / (b.frames.size() - 1))
+                                : 1.0;
+    // Search radius adapts to keyframe spacing: tight (~1.2s) for 1 fps videos,
+    // wider (up to 3.2s) when aligning long videos with mismatched GOPs (e.g. 2s vs 4s).
+    const double searchRadius = std::clamp(0.65 * std::max(avgStepA, avgStepB) + 0.55, 1.1, 3.2);
 
     // Step 2: Fine aligned verification for each offset peak.
+    double bestRankMetric = -1.0;
     for (int roughOffset : candidateOffsets) {
         int evaluated = 0;
         int matched = 0;
@@ -228,11 +236,8 @@ VisualResult alignVisualDirection(const VideoInfo &a, const VideoInfo &b, bool m
 
         const double meanSim = sumMatchedSim / matched;
         const double refinedOffset = sumDelta / matched;
-        const double stepA = (a.frames.size() >= 2)
-                                 ? std::max(0.25, a.frames[1].timestampSec - a.frames[0].timestampSec)
-                                 : 1.0;
-        const double spanA = std::min(durA, (lastA - firstA) + stepA);
-        const double spanB = std::min(durB, (lastB - firstB) + stepB);
+        const double spanA = std::min(durA, (lastA - firstA) + avgStepA);
+        const double spanB = std::min(durB, (lastB - firstB) + avgStepB);
         const double overlapSpan = std::min(spanA, spanB);
 
         const double minRequiredSpan = std::min(3.0, 0.45 * minDur);
@@ -242,14 +247,17 @@ VisualResult alignVisualDirection(const VideoInfo &a, const VideoInfo &b, bool m
             continue;
 
         const double score = 100.0 * std::clamp(0.65 * meanSim + 0.35 * matchFraction, 0.0, 1.0);
-        if (!best.valid || score > best.similarity) {
+        // Prefer offsets that explain more of the clip over short partial coincidences.
+        const double rankMetric = score * (0.70 + 0.30 * containment);
+        if (!best.valid || rankMetric > bestRankMetric) {
+            bestRankMetric = rankMetric;
             best.valid = true;
             best.similarity = score;
             best.offsetSec = refinedOffset;
             best.overlapStartA = firstA;
-            best.overlapEndA = std::min(durA, lastA + stepA);
+            best.overlapEndA = std::min(durA, lastA + avgStepA);
             best.overlapStartB = firstB;
-            best.overlapEndB = std::min(durB, lastB + stepB);
+            best.overlapEndB = std::min(durB, lastB + avgStepB);
             best.overlapRatio = overlap;
             best.containmentRatio = containment;
             best.mirrored = mirrored;
@@ -663,22 +671,57 @@ QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
         }
 
         const int totalPairs = candidatePairs.size();
-        for (int p = 0; p < totalPairs; ++p) {
-            if (cancelled && cancelled->load(std::memory_order_relaxed))
-                return {};
-            const int i = candidatePairs[p].first;
-            const int j = candidatePairs[p].second;
-            PairMatch m = comparePair(videos[i], videos[j], options.useAudio,
-                                      options.minSimilarityPercent, aiVerifier,
-                                      options.aiAllCandidates);
-            if (m.similarity > 0.0) {
-                m.indexA = i;
-                m.indexB = j;
-                dsu.unite(i, j);
-                pairCache.insert(pairKey(i, j), m);
+        const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+        const int matchThreads = std::clamp(hwThreads > 0 ? hwThreads : 4, 1, std::max(1, std::min(8, totalPairs)));
+
+        std::atomic<int> nextPair{0};
+        std::atomic<int> donePairs{0};
+        QMutex mergeMutex;
+        QVector<PairMatch> foundMatches;
+
+        auto matchWorker = [&]() {
+            while (true) {
+                if (cancelled && cancelled->load(std::memory_order_relaxed))
+                    return;
+                const int p = nextPair.fetch_add(1, std::memory_order_relaxed);
+                if (p >= totalPairs)
+                    return;
+                const int i = candidatePairs[p].first;
+                const int j = candidatePairs[p].second;
+                PairMatch m = comparePair(videos[i], videos[j], options.useAudio,
+                                          options.minSimilarityPercent, aiVerifier,
+                                          options.aiAllCandidates);
+                if (m.similarity > 0.0) {
+                    m.indexA = i;
+                    m.indexB = j;
+                    QMutexLocker lock(&mergeMutex);
+                    foundMatches.append(m);
+                }
+                const int done = donePairs.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (progress && ((done % 16) == 0 || done == totalPairs)) {
+                    QMutexLocker lock(&mergeMutex);
+                    progress(done, totalPairs);
+                }
             }
-            if (progress && ((p % 16) == 0 || p + 1 == totalPairs))
-                progress(p + 1, totalPairs);
+        };
+
+        if (matchThreads <= 1) {
+            matchWorker();
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(matchThreads));
+            for (int t = 0; t < matchThreads; ++t)
+                threads.emplace_back(matchWorker);
+            for (auto &t : threads)
+                t.join();
+        }
+
+        if (cancelled && cancelled->load(std::memory_order_relaxed))
+            return {};
+
+        for (const PairMatch &m : foundMatches) {
+            dsu.unite(m.indexA, m.indexB);
+            pairCache.insert(pairKey(m.indexA, m.indexB), m);
         }
     }
 
