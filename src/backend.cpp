@@ -75,9 +75,17 @@ Backend::Backend(QObject *parent, FilePicker *picker,
                 emit scanStateChanged();
             });
 
+    connect(&m_scanner, &Scanner::pausedChanged, this, [this](bool paused) {
+        if (m_paused == paused)
+            return;
+        m_paused = paused;
+        emit scanStateChanged();
+    });
+
     connect(&m_scanner, &Scanner::finished, this,
             [this](const QVector<DuplicateGroup> &groups, const ScanStats &stats) {
                 m_scanning = false;
+                m_paused = false;
                 m_scanStage = QStringLiteral("idle");
                 m_scanProgress = 1.0;
                 m_hasScanned = true;
@@ -97,6 +105,7 @@ Backend::Backend(QObject *parent, FilePicker *picker,
 
     connect(&m_scanner, &Scanner::failed, this, [this](const QString &err) {
         m_scanning = false;
+        m_paused = false;
         m_scanStage = QStringLiteral("idle");
         m_statusError = err;
         emit scanStateChanged();
@@ -105,6 +114,7 @@ Backend::Backend(QObject *parent, FilePicker *picker,
 
     connect(&m_scanner, &Scanner::cancelled, this, [this]() {
         m_scanning = false;
+        m_paused = false;
         m_scanStage = QStringLiteral("idle");
         emit scanStateChanged();
     });
@@ -246,6 +256,7 @@ void Backend::startScan() {
     m_lastDeletedCount = 0;
     m_lastFreedBytes = 0;
     m_scanning = true;
+    m_paused = false;
     m_scanStage = QStringLiteral("discovering");
     m_scanProgress = 0.0;
     m_scanCurrent = 0;
@@ -267,6 +278,18 @@ void Backend::startScan() {
     opts.modelPath = m_modelPath;
 
     m_scanner.start(opts);
+}
+
+void Backend::togglePauseScan() {
+    setPaused(!m_paused);
+}
+
+void Backend::setPaused(bool paused) {
+    if (!m_scanning || m_paused == paused)
+        return;
+    m_paused = paused;
+    m_scanner.setPaused(paused);
+    emit scanStateChanged();
 }
 
 void Backend::cancelScan() {

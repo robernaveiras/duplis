@@ -120,7 +120,9 @@ ApplicationWindow {
         enabled: !win.dialogOpen
         onActivated: {
             if (win.mode === 0) {
-                if (!backend.scanning && backend.folders.length > 0)
+                if (backend.scanning)
+                    backend.togglePauseScan()
+                else if (backend.folders.length > 0)
                     backend.startScan()
             } else if (backend.currentEntryIndex >= 0) {
                 backend.toggleEntrySelected(backend.currentEntryIndex)
@@ -593,7 +595,7 @@ ApplicationWindow {
                                 implicitHeight: progCol.implicitHeight + 24
                                 radius: theme.radius
                                 color: theme.colors.lighter_background || theme.background
-                                border.color: theme.accent
+                                border.color: backend.paused ? (theme.colors.yellow || theme.colors.muted || theme.foreground) : theme.accent
                                 border.width: 1
 
                                 ColumnLayout {
@@ -607,7 +609,9 @@ ApplicationWindow {
 
                                         Label {
                                             Layout.fillWidth: true
-                                            text: win.scanStageLabel(backend.scanStage)
+                                            text: backend.paused
+                                                ? qsTr("Scan paused")
+                                                : win.scanStageLabel(backend.scanStage)
                                             font.weight: Font.DemiBold
                                             font.pixelSize: 14
                                         }
@@ -622,7 +626,7 @@ ApplicationWindow {
 
                                     ProgressBar {
                                         Layout.fillWidth: true
-                                        indeterminate: backend.scanTotal === 0
+                                        indeterminate: backend.scanTotal === 0 && !backend.paused
                                         value: backend.scanProgress
                                     }
 
@@ -637,7 +641,7 @@ ApplicationWindow {
                                 }
                             }
 
-                            // Primary Scan / Cancel action row.
+                            // Primary Scan / Pause / Cancel action row.
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 10
@@ -652,14 +656,31 @@ ApplicationWindow {
                                 }
 
                                 Button {
+                                    id: pauseBtn
+                                    objectName: "pauseScanButton"
+                                    visible: backend.scanning
+                                    highlighted: backend.paused
+                                    Material.roundedScale: theme.radius
+                                    contentItem: Label {
+                                        text: backend.paused ? qsTr("Resume scan") : qsTr("Pause scan")
+                                        color: backend.paused ? theme.accentForeground : theme.foreground
+                                        font.weight: Font.DemiBold
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    onClicked: backend.togglePauseScan()
+                                }
+
+                                Button {
                                     id: scanBtn
                                     objectName: "scanButton"
+                                    visible: !backend.scanning
                                     highlighted: true
                                     enabled: !backend.scanning && backend.folders.length > 0
                                     Material.roundedScale: theme.radius
                                     implicitWidth: 200
                                     contentItem: Label {
-                                        text: backend.scanning ? qsTr("Scanning...") : qsTr("Scan for duplicates")
+                                        text: qsTr("Scan for duplicates")
                                         color: scanBtn.enabled ? theme.accentForeground : theme.foreground
                                         opacity: scanBtn.enabled ? 1.0 : 0.6
                                         font.weight: Font.DemiBold

@@ -13,6 +13,7 @@ class Backend : public QObject {
 
     Q_PROPERTY(QStringList folders READ folders NOTIFY foldersChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanStateChanged)
+    Q_PROPERTY(bool paused READ paused NOTIFY scanStateChanged)
     Q_PROPERTY(QString scanStage READ scanStage NOTIFY scanStateChanged)
     Q_PROPERTY(double scanProgress READ scanProgress NOTIFY scanStateChanged)
     Q_PROPERTY(int scanCurrent READ scanCurrent NOTIFY scanStateChanged)
@@ -67,6 +68,7 @@ public:
 
     QStringList folders() const { return m_folders; }
     bool scanning() const { return m_scanning; }
+    bool paused() const { return m_paused; }
     QString scanStage() const { return m_scanStage; }
     double scanProgress() const { return m_scanProgress; }
     int scanCurrent() const { return m_scanCurrent; }
@@ -132,6 +134,8 @@ public:
     Q_INVOKABLE void removeFolder(int index);
     Q_INVOKABLE void clearFolders();
     Q_INVOKABLE void startScan();
+    Q_INVOKABLE void togglePauseScan();
+    Q_INVOKABLE void setPaused(bool paused);
     Q_INVOKABLE void cancelScan();
     Q_INVOKABLE void resetToSetup();
 
@@ -174,6 +178,7 @@ private:
 
     QStringList m_folders;
     bool m_scanning = false;
+    bool m_paused = false;
     QString m_scanStage = QStringLiteral("idle");
     double m_scanProgress = 0.0;
     int m_scanCurrent = 0;

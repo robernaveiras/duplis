@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstring>
 
 namespace FfmpegExtractor {
@@ -22,9 +23,44 @@ constexpr int kFrameW = 96;
 constexpr int kFrameH = 96;
 constexpr int kFrameBytes = kFrameW * kFrameH * 3;
 
+// Suspends the child process with SIGSTOP while paused so GPU & CPU immediately
+// drop to 0%, then resumes with SIGCONT (or kills cleanly if cancelled).
+// Returns true if the scan was cancelled.
+bool handlePauseOrCancel(QProcess &proc, ScanControl *control) {
+    if (!control)
+        return false;
+    if (control->isCancelled()) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        return true;
+    }
+    if (!control->isPaused())
+        return false;
+
+    const qint64 pid = proc.processId();
+    if (pid > 0)
+        ::kill(static_cast<pid_t>(pid), SIGSTOP);
+
+    const bool cancelled = control->waitIfPaused();
+    if (cancelled) {
+        if (pid > 0)
+            ::kill(static_cast<pid_t>(pid), SIGCONT);
+        proc.kill();
+        proc.waitForFinished(1000);
+        return true;
+    }
+
+    if (pid > 0)
+        ::kill(static_cast<pid_t>(pid), SIGCONT);
+    return false;
+}
+
 bool runProcessCancelable(const QString &program, const QStringList &args,
                           QByteArray &stdoutData, int timeoutMs,
-                          const std::atomic<bool> *cancelled) {
+                          ScanControl *control) {
+    if (control && control->waitIfPaused())
+        return false;
+
     QProcess proc;
     proc.start(program, args);
     if (!proc.waitForStarted(5000))
@@ -33,11 +69,8 @@ bool runProcessCancelable(const QString &program, const QStringList &args,
     int elapsed = 0;
     constexpr int kStep = 100;
     while (proc.state() != QProcess::NotRunning) {
-        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
-            proc.kill();
-            proc.waitForFinished(1000);
+        if (handlePauseOrCancel(proc, control))
             return false;
-        }
         if (proc.waitForFinished(kStep))
             break;
         elapsed += kStep;
@@ -70,7 +103,9 @@ double parseFraction(const QString &str) {
 // long videos while preserving true timestamps for temporal alignment.
 bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
                                QVector<FrameSignature> &outFrames,
-                               const std::atomic<bool> *cancelled) {
+                               ScanControl *control) {
+    if (control && control->waitIfPaused())
+        return false;
     QStringList args;
     args << QStringLiteral("-hide_banner")
          << QStringLiteral("-nostdin")
@@ -108,11 +143,8 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
     };
 
     while (true) {
-        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
-            proc.kill();
-            proc.waitForFinished(1000);
+        if (handlePauseOrCancel(proc, control))
             return false;
-        }
         proc.waitForReadyRead(100);
         if (proc.bytesAvailable() > 0)
             drainStdout();
@@ -180,7 +212,9 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
 
 bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
                             QVector<FrameSignature> &outFrames,
-                            const std::atomic<bool> *cancelled) {
+                            ScanControl *control) {
+    if (control && control->waitIfPaused())
+        return false;
     QStringList args;
     args << QStringLiteral("-hide_banner")
          << QStringLiteral("-loglevel") << QStringLiteral("error")
@@ -215,11 +249,8 @@ bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
     int frameIndex = 0;
 
     while (true) {
-        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
-            proc.kill();
-            proc.waitForFinished(1000);
+        if (handlePauseOrCancel(proc, control))
             return false;
-        }
         const bool ready = proc.waitForReadyRead(100);
         if (ready || proc.bytesAvailable() > 0) {
             buffer.append(proc.readAllStandardOutput());
@@ -313,7 +344,7 @@ bool isVideoFile(const QString &path) {
     return videoExtensions().contains(ext);
 }
 
-bool probeVideo(const QString &path, VideoInfo &out, const std::atomic<bool> *cancelled) {
+bool probeVideo(const QString &path, VideoInfo &out, ScanControl *control) {
     const QFileInfo fi(path);
     if (!fi.exists() || !fi.isFile())
         return false;
@@ -330,7 +361,7 @@ bool probeVideo(const QString &path, VideoInfo &out, const std::atomic<bool> *ca
         QStringLiteral("-show_streams"),
         path,
     };
-    if (!runProcessCancelable(QStringLiteral("ffprobe"), args, jsonData, 15000, cancelled))
+    if (!runProcessCancelable(QStringLiteral("ffprobe"), args, jsonData, 15000, control))
         return false;
 
     const QJsonDocument doc = QJsonDocument::fromJson(jsonData);
@@ -381,14 +412,11 @@ bool probeVideo(const QString &path, VideoInfo &out, const std::atomic<bool> *ca
 
 bool extractFrames(const QString &path, double durationSec, int gpuIndex,
                    QVector<FrameSignature> &outFrames,
-                   const std::atomic<bool> *cancelled) {
-    // For longer videos (> 90 s), fast keyframe-only decoding with exact PTS
-    // is 20x-45x faster than full inter-frame decoding. If keyframes are too
-    // sparse (> 5.5 s average spacing), fall back automatically to dense decode.
+                   ScanControl *control) {
     if (durationSec > 90.0) {
-        if (decodeKeyframesWithFfmpeg(path, durationSec, outFrames, cancelled))
+        if (decodeKeyframesWithFfmpeg(path, durationSec, outFrames, control))
             return true;
-        if (cancelled && cancelled->load(std::memory_order_relaxed))
+        if (control && control->isCancelled())
             return false;
     }
 
@@ -399,16 +427,16 @@ bool extractFrames(const QString &path, double durationSec, int gpuIndex,
         sampleFps = std::min(4.0, 12.0 / durationSec);
 
     if (gpuIndex >= 0) {
-        if (decodeFramesWithFfmpeg(path, sampleFps, gpuIndex, outFrames, cancelled))
+        if (decodeFramesWithFfmpeg(path, sampleFps, gpuIndex, outFrames, control))
             return true;
-        if (cancelled && cancelled->load(std::memory_order_relaxed))
+        if (control && control->isCancelled())
             return false;
     }
-    return decodeFramesWithFfmpeg(path, sampleFps, -1, outFrames, cancelled);
+    return decodeFramesWithFfmpeg(path, sampleFps, -1, outFrames, control);
 }
 
 bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &outStepSec,
-                  const std::atomic<bool> *cancelled) {
+                  ScanControl *control) {
     outSubprints.clear();
     const HardwareInfo hw = detectHardware();
 
@@ -419,7 +447,7 @@ bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &
             QStringLiteral("-length"), QStringLiteral("600"),
             path,
         };
-        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, cancelled)) {
+        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, control)) {
             const QString text = QString::fromUtf8(out);
             for (const QString &line : text.split(QLatin1Char('\n'))) {
                 if (line.startsWith(QStringLiteral("FINGERPRINT="))) {
@@ -440,7 +468,7 @@ bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &
         }
     }
 
-    if (cancelled && cancelled->load(std::memory_order_relaxed))
+    if (control && control->isCancelled())
         return false;
 
     QByteArray pcm;
@@ -456,7 +484,7 @@ bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &
         QStringLiteral("-f"), QStringLiteral("s16le"),
         QStringLiteral("pipe:1"),
     };
-    if (!runProcessCancelable(QStringLiteral("ffmpeg"), args, pcm, 30000, cancelled))
+    if (!runProcessCancelable(QStringLiteral("ffmpeg"), args, pcm, 30000, control))
         return false;
 
     outSubprints = Fingerprint::computeAudioFromPcm8k(pcm);

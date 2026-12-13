@@ -28,17 +28,17 @@ const QStringList &videoExtensions();
 bool isVideoFile(const QString &path);
 
 // Probes container + video/audio stream metadata via ffprobe.
-bool probeVideo(const QString &path, VideoInfo &out, const std::atomic<bool> *cancelled = nullptr);
+bool probeVideo(const QString &path, VideoInfo &out, ScanControl *control = nullptr);
 
 // Extracts temporal frame signatures via ffmpeg (NVDEC CUDA when gpuIndex >= 0,
 // transparently falling back to CPU decoding on unsupported codecs).
 bool extractFrames(const QString &path, double durationSec, int gpuIndex,
                    QVector<FrameSignature> &outFrames,
-                   const std::atomic<bool> *cancelled = nullptr);
+                   ScanControl *control = nullptr);
 
 // Extracts temporal audio subprints via fpcalc (Chromaprint) or ffmpeg 8 kHz PCM fallback.
 bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &outStepSec,
-                  const std::atomic<bool> *cancelled = nullptr);
+                  ScanControl *control = nullptr);
 
 // Extracts a single RGB24 frame at timestampSec scaled to width x height.
 // Used for aligned side-by-side comparison strips and AI verifier embeddings.

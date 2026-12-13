@@ -25,7 +25,16 @@ Scanner::~Scanner() {
 }
 
 void Scanner::cancel() {
-    m_cancelFlag.store(true, std::memory_order_relaxed);
+    m_control.cancel();
+}
+
+void Scanner::setPaused(bool paused) {
+    if (!m_running.load(std::memory_order_relaxed))
+        return;
+    if (m_control.isPaused() == paused)
+        return;
+    m_control.setPaused(paused);
+    emit pausedChanged(paused);
 }
 
 void Scanner::start(const ScanOptions &options) {
@@ -34,7 +43,7 @@ void Scanner::start(const ScanOptions &options) {
     if (m_worker && m_worker->joinable())
         m_worker->join();
 
-    m_cancelFlag.store(false, std::memory_order_relaxed);
+    m_control.reset();
     m_running.store(true, std::memory_order_relaxed);
 
     m_worker = std::make_unique<std::thread>([this, options]() {
@@ -47,7 +56,8 @@ void Scanner::start(const ScanOptions &options) {
                 Qt::QueuedConnection);
         };
 
-        ScanResult res = scanBlocking(options, &m_cancelFlag, progressFn);
+        ScanResult res = scanBlocking(options, &m_control, progressFn);
+        m_control.setPaused(false);
         m_running.store(false, std::memory_order_relaxed);
 
         QMetaObject::invokeMethod(
@@ -65,7 +75,7 @@ void Scanner::start(const ScanOptions &options) {
 }
 
 ScanResult Scanner::scanBlocking(const ScanOptions &options,
-                                 const std::atomic<bool> *cancelled,
+                                 ScanControl *control,
                                  const ProgressFn &progress) {
     ScanResult result;
     QElapsedTimer timer;
@@ -93,7 +103,7 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
     QStringList files;
     QSet<QString> seenPaths;
     for (const QString &folder : options.folders) {
-        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        if (control && control->waitIfPaused()) {
             result.cancelled = true;
             return result;
         }
@@ -103,7 +113,7 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
 
         QDirIterator it(folder, QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
         while (it.hasNext()) {
-            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            if (control && control->waitIfPaused()) {
                 result.cancelled = true;
                 return result;
             }
@@ -168,7 +178,7 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
         const int gpuIndex = workerGpuSlots[w];
         workers.emplace_back([&, gpuIndex]() {
             while (true) {
-                if (cancelled && cancelled->load(std::memory_order_relaxed))
+                if (control && control->waitIfPaused())
                     return;
                 const int idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= files.size())
@@ -194,16 +204,16 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
 
                 bool ok = fromCache;
                 if (!fromCache) {
-                    if (FfmpegExtractor::probeVideo(path, info, cancelled)) {
+                    if (FfmpegExtractor::probeVideo(path, info, control)) {
                         info.quickHash = Fingerprint::computeQuickHash(path, info.fileSize);
                         if (!options.exactOnly) {
                             if (FfmpegExtractor::extractFrames(path, info.durationSec, gpuIndex,
-                                                               info.frames, cancelled)) {
+                                                               info.frames, control)) {
                                 info.effectiveDurationSec =
                                     Fingerprint::computeEffectiveDuration(info.frames, info.durationSec);
                                 if (options.useAudio && info.audioChannels > 0) {
                                     FfmpegExtractor::extractAudio(path, info.audioSubprints,
-                                                                  info.audioStepSec, cancelled);
+                                                                  info.audioStepSec, control);
                                 }
                                 ok = true;
                             }
@@ -212,7 +222,7 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                         }
                     }
 
-                    if (cancelled && cancelled->load(std::memory_order_relaxed))
+                    if (control && control->isCancelled())
                         return;
 
                     if (ok) {
@@ -240,7 +250,7 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
     for (auto &t : workers)
         t.join();
 
-    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+    if (control && control->isCancelled()) {
         result.cancelled = true;
         return result;
     }
@@ -268,13 +278,13 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
         progress(QStringLiteral("matching"), 0, validVideos.size(), {});
 
     result.groups = Matcher::findGroups(
-        validVideos, options, aiVerifier.get(), cancelled,
+        validVideos, options, aiVerifier.get(), control,
         [&progress](int done, int total) {
             if (progress)
                 progress(QStringLiteral("matching"), done, total, {});
         });
 
-    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+    if (control && control->isCancelled()) {
         result.cancelled = true;
         return result;
     }

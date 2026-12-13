@@ -526,6 +526,39 @@ private slots:
         QVERIFY2(diffSim < sameSim - 0.15, qPrintable(QString("AI did not separate distinct frames: same=%1 diff=%2").arg(sameSim).arg(diffSim)));
     }
 
+    void scannerPausesAndResumesCleanly() {
+        QTemporaryDir dir;
+        const QString a = dir.filePath("a.mp4");
+        const QString b = dir.filePath("b.mp4");
+        QVERIFY(generateBaseVideo(a, 6, 320, 180, "24"));
+        QVERIFY(QFile::copy(a, b));
+
+        auto *picker = new FakeFilePicker();
+        Backend backend(nullptr, picker, dir.filePath("cache.db"), dir.filePath("no_model.onnx"));
+        backend.addFolder(dir.path());
+        backend.setMinSizeMb(0.0);
+        backend.setUseGpu(false);
+        backend.setUseAudio(false);
+        backend.setUseAi(false);
+
+        backend.startScan();
+        QVERIFY(backend.scanning());
+        backend.togglePauseScan();
+        QVERIFY(backend.paused());
+
+        // While paused, scan must stay running and paused rather than completing.
+        QTest::qWait(350);
+        QVERIFY(backend.scanning());
+        QVERIFY(backend.paused());
+
+        // Resuming completes the scan cleanly and finds the exact duplicate group.
+        backend.togglePauseScan();
+        QVERIFY(!backend.paused());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.scanning(), 15000);
+        QVERIFY(backend.hasResults());
+        QCOMPARE(backend.totalGroups(), 1);
+    }
+
     void backendSelectionRulesAndSafeDeletion() {
         QTemporaryDir dir;
         const QString bestFile = dir.filePath("best.mp4");

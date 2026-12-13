@@ -7,7 +7,56 @@
 #include <QVector>
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
+
+// Shared cooperative cancel & pause state for scanning workers and subprocesses.
+struct ScanControl {
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> paused{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    bool isCancelled() const { return cancelled.load(std::memory_order_relaxed); }
+    bool isPaused() const { return paused.load(std::memory_order_relaxed); }
+
+    void setPaused(bool value) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            paused.store(value, std::memory_order_relaxed);
+        }
+        cv.notify_all();
+    }
+
+    void cancel() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cancelled.store(true, std::memory_order_relaxed);
+            paused.store(false, std::memory_order_relaxed);
+        }
+        cv.notify_all();
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mutex);
+        cancelled.store(false, std::memory_order_relaxed);
+        paused.store(false, std::memory_order_relaxed);
+    }
+
+    // Sleeps at 0% CPU while paused; returns true if the scan was cancelled.
+    bool waitIfPaused() {
+        if (!paused.load(std::memory_order_relaxed))
+            return cancelled.load(std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this]() {
+            return !paused.load(std::memory_order_relaxed) ||
+                   cancelled.load(std::memory_order_relaxed);
+        });
+        return cancelled.load(std::memory_order_relaxed);
+    }
+};
 
 struct FrameSignature {
     double timestampSec = 0.0;

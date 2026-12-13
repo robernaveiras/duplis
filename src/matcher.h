@@ -24,7 +24,7 @@ PairMatch comparePair(const VideoInfo &a, const VideoInfo &b,
 QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
                                    const ScanOptions &options,
                                    AiVerifier *aiVerifier = nullptr,
-                                   const std::atomic<bool> *cancelled = nullptr,
+                                   ScanControl *control = nullptr,
                                    const ProgressCallback &progress = {});
 
 }  // namespace Matcher

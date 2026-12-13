@@ -505,7 +505,7 @@ PairMatch comparePair(const VideoInfo &a, const VideoInfo &b,
 QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
                                    const ScanOptions &options,
                                    AiVerifier *aiVerifier,
-                                   const std::atomic<bool> *cancelled,
+                                   ScanControl *control,
                                    const ProgressCallback &progress) {
     const int n = videos.size();
     if (n < 2)
@@ -528,7 +528,7 @@ QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
 
     QVector<bool> isExactDuplicateCopy(n, false);
     for (auto it = bySize.cbegin(); it != bySize.cend(); ++it) {
-        if (cancelled && cancelled->load(std::memory_order_relaxed))
+        if (control && control->waitIfPaused())
             return {};
         const QVector<int> &bucket = it.value();
         if (bucket.size() < 2)
@@ -681,7 +681,7 @@ QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
 
         auto matchWorker = [&]() {
             while (true) {
-                if (cancelled && cancelled->load(std::memory_order_relaxed))
+                if (control && control->waitIfPaused())
                     return;
                 const int p = nextPair.fetch_add(1, std::memory_order_relaxed);
                 if (p >= totalPairs)
@@ -716,7 +716,7 @@ QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
                 t.join();
         }
 
-        if (cancelled && cancelled->load(std::memory_order_relaxed))
+        if (control && control->isCancelled())
             return {};
 
         for (const PairMatch &m : foundMatches) {
