@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Duplis
+Name[es]=Duplis
+Name[da]=Duplis
+Name[ar]=Duplis
+Comment=Find exact and similar duplicate videos
+Comment[es]=Encuentra vídeos duplicados exactos y similares
+Comment[da]=Find nøjagtige og lignende duplikerede videoer
+Comment[ar]=البحث عن مقاطع الفيديو المكررة والمتشابهة
+Exec=duplis
+Icon=duplis
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+Keywords=video;duplicate;similar;finder;cleanup;
+StartupWMClass=duplis

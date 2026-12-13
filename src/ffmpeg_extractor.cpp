@@ -1,0 +1,375 @@
+#include "ffmpeg_extractor.h"
+
+#include "fingerprint.h"
+
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QStandardPaths>
+
+#include <algorithm>
+#include <cmath>
+
+namespace FfmpegExtractor {
+
+namespace {
+
+bool runProcessCancelable(const QString &program, const QStringList &args,
+                          QByteArray &stdoutData, int timeoutMs,
+                          const std::atomic<bool> *cancelled) {
+    QProcess proc;
+    proc.start(program, args);
+    if (!proc.waitForStarted(5000))
+        return false;
+
+    int elapsed = 0;
+    constexpr int kStep = 100;
+    while (proc.state() != QProcess::NotRunning) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            proc.kill();
+            proc.waitForFinished(1000);
+            return false;
+        }
+        if (proc.waitForFinished(kStep))
+            break;
+        elapsed += kStep;
+        if (elapsed >= timeoutMs) {
+            proc.kill();
+            proc.waitForFinished(1000);
+            return false;
+        }
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0)
+        return false;
+
+    stdoutData = proc.readAllStandardOutput();
+    return true;
+}
+
+double parseFraction(const QString &str) {
+    const QStringList parts = str.split(QLatin1Char('/'));
+    if (parts.size() == 2) {
+        const double num = parts[0].toDouble();
+        const double den = parts[1].toDouble();
+        if (den > 0.0)
+            return num / den;
+    }
+    return str.toDouble();
+}
+
+bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
+                            QVector<FrameSignature> &outFrames,
+                            const std::atomic<bool> *cancelled) {
+    constexpr int kFrameW = 96;
+    constexpr int kFrameH = 96;
+    constexpr int kFrameBytes = kFrameW * kFrameH * 3;
+
+    QStringList args;
+    args << QStringLiteral("-hide_banner")
+         << QStringLiteral("-loglevel") << QStringLiteral("error")
+         << QStringLiteral("-nostdin");
+    if (gpuIndex >= 0) {
+        args << QStringLiteral("-hwaccel") << QStringLiteral("cuda")
+             << QStringLiteral("-hwaccel_device") << QString::number(gpuIndex);
+    }
+    args << QStringLiteral("-i") << path
+         << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn")
+         << QStringLiteral("-vf")
+         << QStringLiteral("fps=%1,scale=%2:%3:flags=fast_bilinear")
+                .arg(sampleFps, 0, 'f', 4)
+                .arg(kFrameW)
+                .arg(kFrameH)
+         << QStringLiteral("-pix_fmt") << QStringLiteral("rgb24")
+         << QStringLiteral("-f") << QStringLiteral("rawvideo")
+         << QStringLiteral("pipe:1");
+
+    QProcess proc;
+    proc.start(QStringLiteral("ffmpeg"), args);
+    if (!proc.waitForStarted(5000))
+        return false;
+
+    QVector<FrameSignature> frames;
+    QByteArray buffer;
+    buffer.reserve(kFrameBytes * 4);
+    int frameIndex = 0;
+
+    while (true) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            proc.kill();
+            proc.waitForFinished(1000);
+            return false;
+        }
+        const bool ready = proc.waitForReadyRead(100);
+        if (ready || proc.bytesAvailable() > 0) {
+            buffer.append(proc.readAllStandardOutput());
+            int consumed = 0;
+            while (buffer.size() - consumed >= kFrameBytes) {
+                const auto *rgb = reinterpret_cast<const uint8_t *>(buffer.constData() + consumed);
+                const double ts = frameIndex / sampleFps;
+                frames.append(Fingerprint::computeFrame(rgb, kFrameW, kFrameH, ts));
+                consumed += kFrameBytes;
+                ++frameIndex;
+            }
+            if (consumed > 0)
+                buffer.remove(0, consumed);
+        }
+        if (proc.state() == QProcess::NotRunning) {
+            buffer.append(proc.readAllStandardOutput());
+            int consumed = 0;
+            while (buffer.size() - consumed >= kFrameBytes) {
+                const auto *rgb = reinterpret_cast<const uint8_t *>(buffer.constData() + consumed);
+                const double ts = frameIndex / sampleFps;
+                frames.append(Fingerprint::computeFrame(rgb, kFrameW, kFrameH, ts));
+                consumed += kFrameBytes;
+                ++frameIndex;
+            }
+            break;
+        }
+    }
+
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0)
+        return false;
+    if (frames.isEmpty())
+        return false;
+
+    outFrames = std::move(frames);
+    return true;
+}
+
+}  // namespace
+
+HardwareInfo detectHardware() {
+    static const HardwareInfo info = [] {
+        HardwareInfo hw;
+        hw.hasFfmpeg = !QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty();
+        hw.hasFfprobe = !QStandardPaths::findExecutable(QStringLiteral("ffprobe")).isEmpty();
+        hw.hasFpcalc = !QStandardPaths::findExecutable(QStringLiteral("fpcalc")).isEmpty();
+
+        if (hw.hasFfmpeg) {
+            QByteArray out;
+            if (runProcessCancelable(QStringLiteral("ffmpeg"),
+                                     {QStringLiteral("-hide_banner"), QStringLiteral("-hwaccels")},
+                                     out, 3000, nullptr)) {
+                const QString text = QString::fromUtf8(out);
+                hw.hasCudaHwaccel = text.contains(QStringLiteral("\ncuda\n")) ||
+                                    text.contains(QStringLiteral("\ncuda\r\n"));
+            }
+        }
+
+        if (hw.hasCudaHwaccel && !QStandardPaths::findExecutable(QStringLiteral("nvidia-smi")).isEmpty()) {
+            QByteArray out;
+            if (runProcessCancelable(QStringLiteral("nvidia-smi"),
+                                     {QStringLiteral("--query-gpu=name"), QStringLiteral("--format=csv,noheader")},
+                                     out, 3000, nullptr)) {
+                const QStringList lines = QString::fromUtf8(out).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                for (const QString &line : lines) {
+                    const QString trimmed = line.trimmed();
+                    if (!trimmed.isEmpty())
+                        hw.gpuNames.append(trimmed);
+                }
+            }
+        }
+        if (hw.gpuNames.isEmpty())
+            hw.hasCudaHwaccel = false;
+        return hw;
+    }();
+    return info;
+}
+
+const QStringList &videoExtensions() {
+    static const QStringList exts = {
+        QStringLiteral("mp4"),  QStringLiteral("mkv"),  QStringLiteral("avi"),
+        QStringLiteral("mov"),  QStringLiteral("webm"), QStringLiteral("m4v"),
+        QStringLiteral("wmv"),  QStringLiteral("flv"),  QStringLiteral("ts"),
+        QStringLiteral("m2ts"), QStringLiteral("mpg"),  QStringLiteral("mpeg"),
+        QStringLiteral("ogv"),  QStringLiteral("3gp"),
+    };
+    return exts;
+}
+
+bool isVideoFile(const QString &path) {
+    const QString ext = QFileInfo(path).suffix().toLower();
+    return videoExtensions().contains(ext);
+}
+
+bool probeVideo(const QString &path, VideoInfo &out, const std::atomic<bool> *cancelled) {
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile())
+        return false;
+
+    out.path = fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+    out.fileSize = fi.size();
+    out.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+
+    QByteArray jsonData;
+    const QStringList args = {
+        QStringLiteral("-v"), QStringLiteral("quiet"),
+        QStringLiteral("-print_format"), QStringLiteral("json"),
+        QStringLiteral("-show_format"),
+        QStringLiteral("-show_streams"),
+        path,
+    };
+    if (!runProcessCancelable(QStringLiteral("ffprobe"), args, jsonData, 15000, cancelled))
+        return false;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData);
+    if (!doc.isObject())
+        return false;
+
+    const QJsonObject root = doc.object();
+    const QJsonObject fmt = root.value(QStringLiteral("format")).toObject();
+    out.durationSec = fmt.value(QStringLiteral("duration")).toString().toDouble();
+    out.bitrate = fmt.value(QStringLiteral("bit_rate")).toString().toLongLong();
+
+    bool foundVideo = false;
+    const QJsonArray streams = root.value(QStringLiteral("streams")).toArray();
+    for (const QJsonValue &val : streams) {
+        const QJsonObject st = val.toObject();
+        const QString codecType = st.value(QStringLiteral("codec_type")).toString();
+        if (codecType == QStringLiteral("video") && !foundVideo) {
+            // Skip attached cover art pictures (MJPEG/PNG still images inside MKV/MP4).
+            const QJsonObject disp = st.value(QStringLiteral("disposition")).toObject();
+            if (disp.value(QStringLiteral("attached_pic")).toInt() == 1)
+                continue;
+            foundVideo = true;
+            out.width = st.value(QStringLiteral("width")).toInt();
+            out.height = st.value(QStringLiteral("height")).toInt();
+            out.videoCodec = st.value(QStringLiteral("codec_name")).toString();
+            const double avgFps = parseFraction(st.value(QStringLiteral("avg_frame_rate")).toString());
+            const double rFps = parseFraction(st.value(QStringLiteral("r_frame_rate")).toString());
+            out.fps = (avgFps > 0.1 && avgFps < 240.0) ? avgFps : rFps;
+            if (out.durationSec <= 0.0)
+                out.durationSec = st.value(QStringLiteral("duration")).toString().toDouble();
+            const qint64 streamBr = st.value(QStringLiteral("bit_rate")).toString().toLongLong();
+            if (out.bitrate <= 0 && streamBr > 0)
+                out.bitrate = streamBr;
+        } else if (codecType == QStringLiteral("audio") && out.audioCodec.isEmpty()) {
+            out.audioCodec = st.value(QStringLiteral("codec_name")).toString();
+            out.audioChannels = st.value(QStringLiteral("channels")).toInt();
+        }
+    }
+
+    if (!foundVideo || out.width <= 0 || out.height <= 0)
+        return false;
+
+    if (out.bitrate <= 0 && out.durationSec > 0.1)
+        out.bitrate = static_cast<qint64>((out.fileSize * 8.0) / out.durationSec);
+
+    out.effectiveDurationSec = out.durationSec;
+    return true;
+}
+
+bool extractFrames(const QString &path, double durationSec, int gpuIndex,
+                   QVector<FrameSignature> &outFrames,
+                   const std::atomic<bool> *cancelled) {
+    // 1 fps up to 30 min; 0.5 fps for feature-length videos so 2-hour movies stay fast.
+    // Very short clips (< 12 s) sample denser so alignment always has >= 12 frames.
+    double sampleFps = 1.0;
+    if (durationSec > 1800.0)
+        sampleFps = 0.5;
+    else if (durationSec > 0.5 && durationSec < 12.0)
+        sampleFps = std::min(4.0, 12.0 / durationSec);
+
+    if (gpuIndex >= 0) {
+        if (decodeFramesWithFfmpeg(path, sampleFps, gpuIndex, outFrames, cancelled))
+            return true;
+        if (cancelled && cancelled->load(std::memory_order_relaxed))
+            return false;
+    }
+    return decodeFramesWithFfmpeg(path, sampleFps, -1, outFrames, cancelled);
+}
+
+bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &outStepSec,
+                  const std::atomic<bool> *cancelled) {
+    outSubprints.clear();
+    const HardwareInfo hw = detectHardware();
+
+    // Primary: Chromaprint via fpcalc (fast, robust to re-encoding and EQ).
+    if (hw.hasFpcalc) {
+        QByteArray out;
+        const QStringList args = {
+            QStringLiteral("-raw"),
+            QStringLiteral("-length"), QStringLiteral("600"),
+            path,
+        };
+        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, cancelled)) {
+            const QString text = QString::fromUtf8(out);
+            for (const QString &line : text.split(QLatin1Char('\n'))) {
+                if (line.startsWith(QStringLiteral("FINGERPRINT="))) {
+                    const QString list = line.mid(12).trimmed();
+                    const QStringList parts = list.split(QLatin1Char(','), Qt::SkipEmptyParts);
+                    outSubprints.reserve(parts.size());
+                    for (const QString &p : parts) {
+                        bool ok = false;
+                        // Chromaprint prints signed 32-bit integers.
+                        const qint64 v = p.toLongLong(&ok);
+                        if (ok)
+                            outSubprints.append(static_cast<uint32_t>(static_cast<int32_t>(v)));
+                    }
+                    outStepSec = 0.1238;
+                    if (!outSubprints.isEmpty())
+                        return true;
+                }
+            }
+        }
+    }
+
+    if (cancelled && cancelled->load(std::memory_order_relaxed))
+        return false;
+
+    // Fallback: ffmpeg mono 8 kHz PCM -> internal spectral subprints (4 Hz).
+    QByteArray pcm;
+    const QStringList args = {
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"), QStringLiteral("error"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-i"), path,
+        QStringLiteral("-vn"), QStringLiteral("-sn"), QStringLiteral("-dn"),
+        QStringLiteral("-t"), QStringLiteral("600"),
+        QStringLiteral("-ac"), QStringLiteral("1"),
+        QStringLiteral("-ar"), QStringLiteral("8000"),
+        QStringLiteral("-f"), QStringLiteral("s16le"),
+        QStringLiteral("pipe:1"),
+    };
+    if (!runProcessCancelable(QStringLiteral("ffmpeg"), args, pcm, 30000, cancelled))
+        return false;
+
+    outSubprints = Fingerprint::computeAudioFromPcm8k(pcm);
+    outStepSec = 0.25;
+    return !outSubprints.isEmpty();
+}
+
+QImage extractFrameImage(const QString &path, double timestampSec, int width, int height) {
+    if (width <= 0 || height <= 0)
+        return {};
+    const double ts = std::max(0.0, timestampSec);
+    const QStringList args = {
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"), QStringLiteral("error"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-ss"), QString::number(ts, 'f', 3),
+        QStringLiteral("-i"), path,
+        QStringLiteral("-frames:v"), QStringLiteral("1"),
+        QStringLiteral("-vf"), QStringLiteral("scale=%1:%2:flags=bilinear").arg(width).arg(height),
+        QStringLiteral("-pix_fmt"), QStringLiteral("rgb24"),
+        QStringLiteral("-f"), QStringLiteral("rawvideo"),
+        QStringLiteral("pipe:1"),
+    };
+    QByteArray raw;
+    if (!runProcessCancelable(QStringLiteral("ffmpeg"), args, raw, 10000, nullptr))
+        return {};
+
+    const int expected = width * height * 3;
+    if (raw.size() < expected)
+        return {};
+
+    QImage img(width, height, QImage::Format_RGB888);
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(img.scanLine(y), raw.constData() + y * width * 3, static_cast<size_t>(width * 3));
+    }
+    return img;
+}
+
+}  // namespace FfmpegExtractor

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="#181825"/>
+  <!-- Back overlapping video frame -->
+  <rect x="20" y="12" width="32" height="24" rx="4" fill="#313244" stroke="#9399b2" stroke-width="2"/>
+  <!-- Front primary video frame -->
+  <rect x="12" y="24" width="34" height="26" rx="4" fill="#1e1e2e" stroke="#f9e2af" stroke-width="2.5"/>
+  <!-- Play triangle inside front frame -->
+  <polygon points="25,31 25,43 36,37" fill="#f9e2af"/>
+  <!-- Small sprocket dots -->
+  <circle cx="17" cy="29" r="1.5" fill="#f9e2af"/>
+  <circle cx="17" cy="37" r="1.5" fill="#f9e2af"/>
+  <circle cx="17" cy="45" r="1.5" fill="#f9e2af"/>
+</svg>

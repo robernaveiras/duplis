@@ -1,0 +1,13 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="CompareStrip.qml">CompareStrip.qml</file>
+        <file alias="DeleteDialog.qml">DeleteDialog.qml</file>
+        <file alias="VideoPlayerPane.qml">VideoPlayerPane.qml</file>
+        <file alias="duplis.svg">../share/duplis.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/es.json">i18n/es.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="i18n/ar.json">i18n/ar.json</file>
+    </qresource>
+</RCC>
