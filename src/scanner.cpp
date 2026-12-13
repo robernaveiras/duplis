@@ -139,38 +139,141 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
         return result;
     }
 
-    // Stage 2: Parallel metadata + fingerprint extraction with SQLite cache and GPU distribution.
+    // Stage 2: Exact-duplicate pre-pass (size -> quickHash -> fullHash) BEFORE
+    // running FFmpeg/fpcalc so byte-identical copies only get decoded once.
     FingerprintCache cache(options.cachePath);
-    QVector<VideoInfo> videos(files.size());
-    QVector<bool> okFlags(files.size(), false);
+    const int totalFiles = files.size();
+    QVector<qint64> fileSizes(totalFiles, 0);
+    QVector<qint64> fileMtimes(totalFiles, 0);
+    QVector<QByteArray> preQuick(totalFiles);
+    QVector<QByteArray> preFull(totalFiles);
+    QVector<int> exactRep(totalFiles);
+    QHash<qint64, QVector<int>> bySize;
+    bySize.reserve(totalFiles);
 
-    std::atomic<int> nextIndex{0};
+    for (int i = 0; i < totalFiles; ++i) {
+        exactRep[i] = i;
+        const QFileInfo fi(files[i]);
+        fileSizes[i] = fi.size();
+        fileMtimes[i] = fi.lastModified().toMSecsSinceEpoch();
+        bySize[fileSizes[i]].append(i);
+    }
+
+    for (auto it = bySize.cbegin(); it != bySize.cend(); ++it) {
+        if (control && control->waitIfPaused()) {
+            result.cancelled = true;
+            return result;
+        }
+        const QVector<int> &bucket = it.value();
+        if (bucket.size() < 2)
+            continue;
+
+        QHash<QByteArray, QVector<int>> byQuick;
+        for (int idx : bucket) {
+            if (auto cached = cache.lookup(files[idx], fileSizes[idx], fileMtimes[idx])) {
+                preQuick[idx] = cached->quickHash;
+                preFull[idx] = cached->fullHash;
+            }
+            if (preQuick[idx].isEmpty())
+                preQuick[idx] = Fingerprint::computeQuickHash(files[idx], fileSizes[idx]);
+            if (!preQuick[idx].isEmpty())
+                byQuick[preQuick[idx]].append(idx);
+        }
+
+        for (auto qit = byQuick.cbegin(); qit != byQuick.cend(); ++qit) {
+            const QVector<int> &qbucket = qit.value();
+            if (qbucket.size() < 2)
+                continue;
+
+            QHash<QByteArray, QVector<int>> byFull;
+            for (int idx : qbucket) {
+                if (control && control->waitIfPaused()) {
+                    result.cancelled = true;
+                    return result;
+                }
+                if (preFull[idx].isEmpty())
+                    preFull[idx] = Fingerprint::computeFullHash(files[idx]);
+                if (!preFull[idx].isEmpty())
+                    byFull[preFull[idx]].append(idx);
+            }
+
+            for (auto fit = byFull.cbegin(); fit != byFull.cend(); ++fit) {
+                const QVector<int> &fbucket = fit.value();
+                if (fbucket.size() < 2)
+                    continue;
+                // Prefer an already-cached copy as representative when available.
+                int rep = fbucket.first();
+                for (int idx : fbucket) {
+                    if (auto cached = cache.lookup(files[idx], fileSizes[idx], fileMtimes[idx])) {
+                        if (options.exactOnly || !cached->frames.isEmpty()) {
+                            rep = idx;
+                            break;
+                        }
+                    }
+                }
+                for (int idx : fbucket)
+                    exactRep[idx] = rep;
+            }
+        }
+    }
+
+    QVector<int> workIndices;
+    QHash<int, QVector<int>> exactSiblings;
+    workIndices.reserve(totalFiles);
+    for (int i = 0; i < totalFiles; ++i) {
+        if (exactRep[i] == i)
+            workIndices.append(i);
+        else
+            exactSiblings[exactRep[i]].append(i);
+    }
+
+    // Stage 3: Parallel metadata + fingerprint extraction on unique representatives,
+    // with balanced GPU+CPU worker pool and batched SQLite cache commits.
+    QVector<VideoInfo> videos(totalFiles);
+    QVector<bool> okFlags(totalFiles, false);
+
+    std::atomic<int> nextWork{0};
     std::atomic<int> completed{0};
     std::atomic<int> cachedCount{0};
     std::atomic<int> analyzedCount{0};
     std::atomic<int> failedCount{0};
     QMutex progressMutex;
+    QMutex cacheBatchMutex;
+    QVector<VideoInfo> pendingCache;
+    pendingCache.reserve(24);
 
-    // Hybrid GPU + CPU worker pool: dedicate 2 NVDEC slots per NVIDIA GPU AND
-    // parallel CPU workers so all GPUs and all CPU cores work simultaneously.
+    auto enqueueCache = [&](const VideoInfo &info) {
+        QVector<VideoInfo> toFlush;
+        {
+            QMutexLocker lock(&cacheBatchMutex);
+            pendingCache.append(info);
+            if (pendingCache.size() >= 16)
+                toFlush.swap(pendingCache);
+        }
+        if (!toFlush.isEmpty())
+            cache.storeBatch(toFlush);
+    };
+
+    // Balanced hybrid worker pool: 2 NVDEC slots per GPU + half the CPU cores so
+    // CPU and SATA/NVMe storage are fully utilized without thread oversubscription.
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
     const int cpuCores = hwThreads > 0 ? hwThreads : 4;
     const int gpuCount = static_cast<int>(hw.gpuNames.size());
     QVector<int> workerGpuSlots;
     if (useGpu && gpuCount > 0) {
-        const int gpuWorkers = std::min(6, gpuCount * 2);
+        const int gpuWorkers = std::min(4, gpuCount * 2);
         for (int g = 0; g < gpuWorkers; ++g)
             workerGpuSlots.append(g % gpuCount);
-        const int cpuWorkers = std::clamp(cpuCores - 2, 2, 6);
+        const int cpuWorkers = std::clamp(cpuCores / 2, 2, 4);
         for (int c = 0; c < cpuWorkers; ++c)
             workerGpuSlots.append(-1);
     } else {
-        const int cpuWorkers = std::clamp(cpuCores, 2, 8);
+        const int cpuWorkers = std::clamp(cpuCores, 2, 6);
         for (int c = 0; c < cpuWorkers; ++c)
             workerGpuSlots.append(-1);
     }
 
-    const int actualWorkers = std::min(static_cast<int>(workerGpuSlots.size()), static_cast<int>(files.size()));
+    const int actualWorkers = std::min(static_cast<int>(workerGpuSlots.size()), static_cast<int>(workIndices.size()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(actualWorkers));
 
@@ -180,14 +283,14 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
             while (true) {
                 if (control && control->waitIfPaused())
                     return;
-                const int idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= files.size())
+                const int wi = nextWork.fetch_add(1, std::memory_order_relaxed);
+                if (wi >= workIndices.size())
                     return;
 
+                const int idx = workIndices[wi];
                 const QString &path = files[idx];
-                const QFileInfo fi(path);
-                const qint64 size = fi.size();
-                const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
+                const qint64 size = fileSizes[idx];
+                const qint64 mtime = fileMtimes[idx];
 
                 VideoInfo info;
                 bool fromCache = false;
@@ -197,6 +300,8 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                                           cached->audioChannels == 0 || !cached->audioSubprints.isEmpty();
                     if (hasVisual && hasAudio) {
                         info = std::move(*cached);
+                        if (info.fullHash.isEmpty() && !preFull[idx].isEmpty())
+                            info.fullHash = preFull[idx];
                         fromCache = true;
                         cachedCount.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -205,7 +310,11 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                 bool ok = fromCache;
                 if (!fromCache) {
                     if (FfmpegExtractor::probeVideo(path, info, control)) {
-                        info.quickHash = Fingerprint::computeQuickHash(path, info.fileSize);
+                        info.quickHash = preQuick[idx].isEmpty()
+                                             ? Fingerprint::computeQuickHash(path, info.fileSize)
+                                             : preQuick[idx];
+                        if (!preFull[idx].isEmpty())
+                            info.fullHash = preFull[idx];
                         if (!options.exactOnly) {
                             if (FfmpegExtractor::extractFrames(path, info.durationSec, gpuIndex,
                                                                info.frames, control)) {
@@ -226,22 +335,46 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                         return;
 
                     if (ok) {
-                        cache.store(info);
+                        enqueueCache(info);
                         analyzedCount.fetch_add(1, std::memory_order_relaxed);
                     } else {
                         failedCount.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
 
+                int stepDone = 1;
                 if (ok) {
+                    // Populate byte-identical siblings directly without re-decoding them.
+                    const QVector<int> siblings = exactSiblings.value(idx);
+                    for (int sib : siblings) {
+                        VideoInfo sibInfo = info;
+                        sibInfo.path = files[sib];
+                        sibInfo.mtimeMs = fileMtimes[sib];
+                        if (!preQuick[sib].isEmpty())
+                            sibInfo.quickHash = preQuick[sib];
+                        if (!preFull[sib].isEmpty())
+                            sibInfo.fullHash = preFull[sib];
+
+                        const bool sibCached = cache.lookup(sibInfo.path, sibInfo.fileSize, sibInfo.mtimeMs).has_value();
+                        if (sibCached) {
+                            cachedCount.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            enqueueCache(sibInfo);
+                            analyzedCount.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        videos[sib] = std::move(sibInfo);
+                        okFlags[sib] = true;
+                        ++stepDone;
+                    }
                     videos[idx] = std::move(info);
                     okFlags[idx] = true;
                 }
 
-                const int done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+                const int done = completed.fetch_add(stepDone, std::memory_order_relaxed) + stepDone;
                 if (progress) {
                     QMutexLocker lock(&progressMutex);
-                    progress(QStringLiteral("analyzing"), done, files.size(), fi.fileName());
+                    progress(QStringLiteral("analyzing"), std::min(done, totalFiles), totalFiles,
+                             QFileInfo(path).fileName());
                 }
             }
         });
@@ -249,6 +382,10 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
 
     for (auto &t : workers)
         t.join();
+
+    // Flush any remaining cached entries even if cancelled so completed work is preserved.
+    if (!pendingCache.isEmpty())
+        cache.storeBatch(pendingCache);
 
     if (control && control->isCancelled()) {
         result.cancelled = true;

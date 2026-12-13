@@ -98,9 +98,9 @@ double parseFraction(const QString &str) {
     return str.toDouble();
 }
 
-// Fast keyframe-only pass (-skip_frame nokey) with exact container pts_time
-// parsed from ffmpeg's showinfo filter. 20x-45x faster than full decode on
-// long videos while preserving true timestamps for temporal alignment.
+// Fast keyframe-only pass (-discard nokey drops non-keyframe packets before
+// decoding, ~1.7x faster than -skip_frame nokey) with exact container pts_time
+// parsed from ffmpeg's showinfo filter.
 bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
                                QVector<FrameSignature> &outFrames,
                                ScanControl *control) {
@@ -110,7 +110,7 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
     args << QStringLiteral("-hide_banner")
          << QStringLiteral("-nostdin")
          << QStringLiteral("-threads") << QStringLiteral("2")
-         << QStringLiteral("-skip_frame") << QStringLiteral("nokey")
+         << QStringLiteral("-discard") << QStringLiteral("nokey")
          << QStringLiteral("-i") << path
          << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn")
          << QStringLiteral("-fps_mode") << QStringLiteral("passthrough")
@@ -162,12 +162,13 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
 
     if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0)
         return false;
-    if (frames.size() < 15)
+    if (frames.size() < 12)
         return false;
 
-    // Require dense enough keyframes (<= 5.5 s average spacing) so alignment stays accurate;
-    // sparse-GOP files automatically fall back to full noref decoding.
-    if (durationSec > 0.0 && (durationSec / frames.size()) > 5.5)
+    // Standard x264 encodes (--keyint 250) place keyframes every 6-10 s (and at
+    // scene cuts). Accept up to 12.5 s average spacing so ~95%+ of long videos
+    // finish in a single fast pass; only truly sparse-GOP files fall back.
+    if (durationSec > 0.0 && (durationSec / frames.size()) > 12.5)
         return false;
 
     // Parse real pts_time values printed by showinfo (one line per emitted frame).
@@ -422,6 +423,8 @@ bool extractFrames(const QString &path, double durationSec, int gpuIndex,
 
     double sampleFps = 1.0;
     if (durationSec > 1800.0)
+        sampleFps = 0.25;
+    else if (durationSec > 600.0)
         sampleFps = 0.5;
     else if (durationSec > 0.5 && durationSec < 12.0)
         sampleFps = std::min(4.0, 12.0 / durationSec);

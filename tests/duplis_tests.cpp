@@ -446,6 +446,126 @@ private slots:
                  qPrintable(QString("Long keyframe match similarity too low: %1").arg(res.groups[0].entries[1].similarity)));
     }
 
+    void detectsX264DefaultGop250ViaSingleFastPass() {
+        QTemporaryDir dir;
+        const QString a = dir.filePath("x264_gop250_a.mp4");
+        const QString b = dir.filePath("x264_gop250_b.mp4");
+
+        // 130-second video with x264's default keyint=250 (~10s keyframe spacing at 25 fps).
+        QVERIFY(runFfmpeg({
+            "-f", "lavfi", "-i", "testsrc2=duration=130:size=320x180:rate=25",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "250",
+            "-pix_fmt", "yuv420p", "-an", a,
+        }));
+        QVERIFY(runFfmpeg({
+            "-i", a, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-g", "250",
+            "-an", b,
+        }));
+
+        ScanOptions opts;
+        opts.folders = {dir.path()};
+        opts.minFileSizeBytes = 0;
+        opts.minSimilarityPercent = 75;
+        opts.useGpu = false;
+        opts.useAudio = false;
+        opts.useAi = false;
+        opts.cachePath = dir.filePath("cache.db");
+
+        const ScanResult res = Scanner::scanBlocking(opts);
+        QVERIFY2(res.error.isEmpty(), qPrintable(res.error));
+        QCOMPARE(res.groups.size(), 1);
+        QCOMPARE(res.groups[0].entries.size(), 2);
+        // Must have stayed on the single fast -discard nokey pass (~13 keyframes, not 130 dense frames).
+        QVERIFY2(res.groups[0].entries[0].info.frames.size() <= 30,
+                 qPrintable(QString("Expected keyframe pass, got %1 frames").arg(res.groups[0].entries[0].info.frames.size())));
+    }
+
+    void largeScaleLshAndIndexedAudioMatchFast() {
+        // Exercise the >80 video 20-bit visual + 24-bit audio LSH path and 10-bit
+        // indexed alignAudio path with 120 videos (300 frames + 1000 audio subprints each).
+        QVector<VideoInfo> videos;
+        videos.reserve(123);
+
+        auto makeRngVideo = [](int id, uint64_t seed) {
+            VideoInfo v;
+            v.path = QString("/fake/vid_%1.mp4").arg(id);
+            v.fileSize = 5000000 + id * 100;
+            v.durationSec = 300.0;
+            v.effectiveDurationSec = 300.0;
+            v.width = 1920;
+            v.height = 1080;
+            v.bitrate = 4000000;
+            v.videoCodec = "h264";
+            v.audioChannels = 2;
+            v.audioStepSec = 0.1238;
+            uint64_t x = seed * 0x9E3779B97F4A7C15ULL + 1;
+            auto next64 = [&]() {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                return x * 0x2545F4914F6CDD1DULL;
+            };
+            v.frames.resize(300);
+            for (int f = 0; f < 300; ++f) {
+                v.frames[f].timestampSec = static_cast<double>(f);
+                v.frames[f].phash = next64();
+                v.frames[f].mirroredPhash = next64();
+                v.frames[f].entropy = 120;
+                for (int c = 0; c < 16; ++c)
+                    v.frames[f].colorHist[c] = static_cast<uint8_t>((seed * 31 + f + c * 7) % 64);
+            }
+            v.audioSubprints.resize(1000);
+            for (int a = 0; a < 1000; ++a)
+                v.audioSubprints[a] = static_cast<uint32_t>(next64() & 0xFFFFFFFFu);
+            return v;
+        };
+
+        for (int i = 0; i < 120; ++i)
+            videos.append(makeRngVideo(i, static_cast<uint64_t>(i + 1)));
+
+        // Duplicate #1: trimmed + 1-bit noisy copy of video 10.
+        VideoInfo dupVis = videos[10];
+        dupVis.path = "/fake/vid_10_trim.mp4";
+        dupVis.fileSize = 2500000;
+        dupVis.durationSec = 150.0;
+        dupVis.effectiveDurationSec = 150.0;
+        dupVis.frames.resize(150);
+        for (int f = 0; f < 150; ++f)
+            dupVis.frames[f].phash ^= (uint64_t{1} << (f % 64));
+        dupVis.audioSubprints.clear();
+        videos.append(dupVis);
+
+        // Duplicate #2: mirrored copy of video 20.
+        VideoInfo dupMirror = videos[20];
+        dupMirror.path = "/fake/vid_20_mirror.mp4";
+        dupMirror.fileSize = 4800000;
+        for (int f = 0; f < dupMirror.frames.size(); ++f)
+            std::swap(dupMirror.frames[f].phash, dupMirror.frames[f].mirroredPhash);
+        dupMirror.audioSubprints.clear();
+        videos.append(dupMirror);
+
+        // Duplicate #3: audio-only match of video 30 shifted by +40 subprints (~5s).
+        VideoInfo dupAud = makeRngVideo(999, 99999);
+        dupAud.path = "/fake/vid_30_audio.mp4";
+        dupAud.fileSize = 4200000;
+        for (int a = 40; a < 1000; ++a)
+            dupAud.audioSubprints[a] = videos[30].audioSubprints[a - 40] ^ (uint32_t{1} << (a % 32));
+        videos.append(dupAud);
+
+        ScanOptions opts;
+        opts.minSimilarityPercent = 75;
+        opts.useAudio = true;
+        opts.useAi = false;
+
+        QElapsedTimer timer;
+        timer.start();
+        const QVector<DuplicateGroup> groups = Matcher::findGroups(videos, opts);
+        const qint64 elapsedMs = timer.elapsed();
+
+        QCOMPARE(groups.size(), 3);
+        QVERIFY2(elapsedMs < 3000, qPrintable(QString("LSH matching too slow: %1 ms").arg(elapsedMs)));
+    }
+
     void audioFingerprintRescuesHeavilyAlteredVisuals() {
         QTemporaryDir dir;
         const QString orig = dir.filePath("orig_audio.mp4");

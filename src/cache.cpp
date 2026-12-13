@@ -196,6 +196,13 @@ std::optional<VideoInfo> FingerprintCache::lookup(const QString &filePath, qint6
 }
 
 bool FingerprintCache::store(const VideoInfo &info) {
+    return storeBatch({info});
+}
+
+bool FingerprintCache::storeBatch(const QVector<VideoInfo> &items) {
+    if (items.isEmpty())
+        return true;
+
     QMutexLocker lock(&m_mutex);
     if (!m_db)
         return false;
@@ -211,33 +218,52 @@ bool FingerprintCache::store(const VideoInfo &info) {
     if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return false;
 
-    const QByteArray pathUtf8 = info.path.toUtf8();
-    const QByteArray vcUtf8 = info.videoCodec.toUtf8();
-    const QByteArray acUtf8 = info.audioCodec.toUtf8();
-    const QByteArray framesBlob = packFrames(info.frames);
-    const QByteArray audioBlob = packAudio(info.audioSubprints);
+    if (sqlite3_exec(m_db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
 
-    sqlite3_bind_text(stmt, 1, pathUtf8.constData(), pathUtf8.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, info.fileSize);
-    sqlite3_bind_int64(stmt, 3, info.mtimeMs);
-    sqlite3_bind_blob(stmt, 4, info.quickHash.constData(), info.quickHash.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 5, info.fullHash.constData(), info.fullHash.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 6, info.durationSec);
-    sqlite3_bind_double(stmt, 7, info.effectiveDurationSec);
-    sqlite3_bind_int(stmt, 8, info.width);
-    sqlite3_bind_int(stmt, 9, info.height);
-    sqlite3_bind_double(stmt, 10, info.fps);
-    sqlite3_bind_int64(stmt, 11, info.bitrate);
-    sqlite3_bind_text(stmt, 12, vcUtf8.constData(), vcUtf8.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 13, acUtf8.constData(), acUtf8.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 14, info.audioChannels);
-    sqlite3_bind_blob(stmt, 15, framesBlob.constData(), framesBlob.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 16, audioBlob.constData(), audioBlob.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_double(stmt, 17, info.audioStepSec);
+    bool allOk = true;
+    for (const VideoInfo &info : items) {
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
 
-    const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+        const QByteArray pathUtf8 = info.path.toUtf8();
+        const QByteArray vcUtf8 = info.videoCodec.toUtf8();
+        const QByteArray acUtf8 = info.audioCodec.toUtf8();
+        const QByteArray framesBlob = packFrames(info.frames);
+        const QByteArray audioBlob = packAudio(info.audioSubprints);
+
+        sqlite3_bind_text(stmt, 1, pathUtf8.constData(), pathUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, info.fileSize);
+        sqlite3_bind_int64(stmt, 3, info.mtimeMs);
+        sqlite3_bind_blob(stmt, 4, info.quickHash.constData(), info.quickHash.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 5, info.fullHash.constData(), info.fullHash.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 6, info.durationSec);
+        sqlite3_bind_double(stmt, 7, info.effectiveDurationSec);
+        sqlite3_bind_int(stmt, 8, info.width);
+        sqlite3_bind_int(stmt, 9, info.height);
+        sqlite3_bind_double(stmt, 10, info.fps);
+        sqlite3_bind_int64(stmt, 11, info.bitrate);
+        sqlite3_bind_text(stmt, 12, vcUtf8.constData(), vcUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 13, acUtf8.constData(), acUtf8.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 14, info.audioChannels);
+        sqlite3_bind_blob(stmt, 15, framesBlob.constData(), framesBlob.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_blob(stmt, 16, audioBlob.constData(), audioBlob.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_double(stmt, 17, info.audioStepSec);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            allOk = false;
+            break;
+        }
+    }
+
     sqlite3_finalize(stmt);
-    return ok;
+    if (allOk)
+        sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
+    else
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return allOk;
 }
 
 bool FingerprintCache::clear() {

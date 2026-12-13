@@ -24,6 +24,7 @@ public:
 
     std::optional<VideoInfo> lookup(const QString &filePath, qint64 fileSize, qint64 mtimeMs);
     bool store(const VideoInfo &info);
+    bool storeBatch(const QVector<VideoInfo> &items);
     bool clear();
     int entryCount();
     qint64 databaseSizeBytes() const;
