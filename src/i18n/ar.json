@@ -49,6 +49,7 @@
   "Back to scan setup": "العودة إلى الإعداد",
   "Best overall quality": "أفضل جودة شاملة",
   "Best to keep": "الأفضل للاحتفاظ",
+  "Calculating...": "جارٍ الحساب...",
   "Cancel": "إلغاء",
   "Cancel scan": "إلغاء الفحص",
   "Cleaned %Ln files (%1)": {
@@ -74,6 +75,8 @@
   "Detection settings": "إعدادات الاكتشاف",
   "Discovering video files...": "البحث عن ملفات الفيديو...",
   "Dismiss": "تجاهل",
+  "Elapsed %1": "المنقضي %1",
+  "Est. remaining %1": "المتبقي تقديرياً %1",
   "Exact": "مطابق",
   "Exact duplicates only": "المكررات المطابقة تماماً فقط",
   "Find exact, re-encoded, trimmed, and intro-shifted video duplicates.": "ابحث عن مقاطع الفيديو المكررة والمقصوصة والمتشابهة حتى مع اختلاف المقدمة.",

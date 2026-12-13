@@ -546,10 +546,12 @@ private slots:
         backend.togglePauseScan();
         QVERIFY(backend.paused());
 
-        // While paused, scan must stay running and paused rather than completing.
+        // While paused, scan must stay running and elapsed time must stay frozen.
+        const qint64 pausedElapsed = backend.scanElapsedSec();
         QTest::qWait(350);
         QVERIFY(backend.scanning());
         QVERIFY(backend.paused());
+        QCOMPARE(backend.scanElapsedSec(), pausedElapsed);
 
         // Resuming completes the scan cleanly and finds the exact duplicate group.
         backend.togglePauseScan();
@@ -557,6 +559,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!backend.scanning(), 15000);
         QVERIFY(backend.hasResults());
         QCOMPARE(backend.totalGroups(), 1);
+        QCOMPARE(backend.scanEtaSec(), 0);
     }
 
     void backendSelectionRulesAndSafeDeletion() {

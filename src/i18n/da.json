@@ -37,6 +37,7 @@
   "Back to scan setup": "Tilbage til opsætning",
   "Best overall quality": "Bedste samlede kvalitet",
   "Best to keep": "Bedst at beholde",
+  "Calculating...": "Beregner...",
   "Cancel": "Annuller",
   "Cancel scan": "Annuller scanning",
   "Cleaned %Ln files (%1)": {
@@ -58,6 +59,8 @@
   "Detection settings": "Indstillinger for genkendelse",
   "Discovering video files...": "Finder videofiler...",
   "Dismiss": "Luk",
+  "Elapsed %1": "Forløbet %1",
+  "Est. remaining %1": "Anslået rest %1",
   "Exact": "Nøjagtig",
   "Exact duplicates only": "Kun nøjagtige dubletter",
   "Find exact, re-encoded, trimmed, and intro-shifted video duplicates.": "Find nøjagtige, genkodede, afkortede og intro-forskudte videodubletter.",

@@ -37,6 +37,7 @@
   "Back to scan setup": "Back to scan setup",
   "Best overall quality": "Best overall quality",
   "Best to keep": "Best to keep",
+  "Calculating...": "Calculating...",
   "Cancel": "Cancel",
   "Cancel scan": "Cancel scan",
   "Cleaned %Ln files (%1)": {
@@ -58,6 +59,8 @@
   "Detection settings": "Detection settings",
   "Discovering video files...": "Discovering video files...",
   "Dismiss": "Dismiss",
+  "Elapsed %1": "Elapsed %1",
+  "Est. remaining %1": "Est. remaining %1",
   "Exact": "Exact",
   "Exact duplicates only": "Exact duplicates only",
   "Find exact, re-encoded, trimmed, and intro-shifted video duplicates.": "Find exact, re-encoded, trimmed, and intro-shifted video duplicates.",

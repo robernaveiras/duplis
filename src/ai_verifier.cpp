@@ -40,8 +40,8 @@ struct AiVerifier::Impl {
             if (opts) api->ReleaseSessionOptions(opts);
             if (env) api->ReleaseEnv(env);
         }
-        if (dlHandle)
-            dlclose(dlHandle);
+        // Keep libonnxruntime.so mapped for the lifetime of the process: unloading
+        // a C++ runtime with internal thread pools via dlclose can crash on exit.
     }
 };
 
@@ -57,6 +57,14 @@ bool checkStatus(const OrtApi *api, OrtStatus *st, QString *errOut = nullptr) {
 }
 
 void *openOnnxLibrary(QString &loadedPath) {
+    static QMutex libMutex;
+    static void *cachedHandle = nullptr;
+    static QString cachedPath;
+    QMutexLocker lock(&libMutex);
+    if (cachedHandle) {
+        loadedPath = cachedPath;
+        return cachedHandle;
+    }
     const QString homeRuntime =
         QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
         QStringLiteral("/duplis/runtime/lib/libonnxruntime.so");
@@ -70,6 +78,8 @@ void *openOnnxLibrary(QString &loadedPath) {
     };
     for (const QString &cand : candidates) {
         if (void *h = dlopen(cand.toUtf8().constData(), RTLD_LAZY | RTLD_LOCAL)) {
+            cachedHandle = h;
+            cachedPath = cand;
             loadedPath = cand;
             return h;
         }

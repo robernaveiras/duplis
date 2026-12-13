@@ -630,13 +630,32 @@ ApplicationWindow {
                                         value: backend.scanProgress
                                     }
 
-                                    Label {
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        visible: backend.scanCurrentFile.length > 0
-                                        text: backend.scanCurrentFile
-                                        elide: Text.ElideMiddle
-                                        font.pixelSize: 12
-                                        color: theme.colors.muted || theme.foreground
+                                        spacing: 12
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: backend.scanCurrentFile
+                                            elide: Text.ElideMiddle
+                                            font.pixelSize: 12
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+
+                                        Label {
+                                            objectName: "scanClockLabel"
+                                            font.pixelSize: 12
+                                            color: theme.foreground
+                                            opacity: 0.78
+                                            text: {
+                                                void translator.language
+                                                const elapsed = qsTr("Elapsed %1").arg(backend.formatTime(backend.scanElapsedSec))
+                                                const eta = backend.scanEtaSec >= 0
+                                                    ? qsTr("Est. remaining %1").arg(backend.formatTime(backend.scanEtaSec))
+                                                    : qsTr("Calculating...")
+                                                return elapsed + " · " + eta
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -2,20 +2,35 @@
 
 #include "ffmpeg_extractor.h"
 
+#include <QMetaObject>
+#include <QPointer>
 #include <QRunnable>
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 
 namespace {
 
 class FrameResponse : public QQuickImageResponse {
 public:
+    FrameResponse() : m_cancelled(std::make_shared<std::atomic<bool>>(false)) {}
+    ~FrameResponse() override {
+        m_cancelled->store(true, std::memory_order_relaxed);
+    }
+
     QQuickTextureFactory *textureFactory() const override {
         return m_image.isNull() ? nullptr : QQuickTextureFactory::textureFactoryForImage(m_image);
     }
 
     QString errorString() const override { return m_error; }
+
+    void cancel() override {
+        m_cancelled->store(true, std::memory_order_relaxed);
+    }
+
+    std::shared_ptr<std::atomic<bool>> cancelToken() const { return m_cancelled; }
 
     void setResult(const QImage &img) {
         m_image = img;
@@ -30,14 +45,16 @@ public:
 private:
     QImage m_image;
     QString m_error;
+    std::shared_ptr<std::atomic<bool>> m_cancelled;
 };
 
 class FrameTask : public QRunnable {
 public:
-    FrameTask(FrameResponse *response, QString cacheKey, QString path,
-              double ts, int width, int height,
+    FrameTask(QPointer<FrameResponse> response, std::shared_ptr<std::atomic<bool>> cancelToken,
+              QString cacheKey, QString path, double ts, int width, int height,
               QMutex *cacheMutex, QCache<QString, QImage> *cache)
-        : m_response(response),
+        : m_response(std::move(response)),
+          m_cancelled(std::move(cancelToken)),
           m_cacheKey(std::move(cacheKey)),
           m_path(std::move(path)),
           m_ts(ts),
@@ -47,24 +64,41 @@ public:
           m_cache(cache) {}
 
     void run() override {
+        if (m_cancelled->load(std::memory_order_relaxed))
+            return;
+
         QImage img = FfmpegExtractor::extractFrameImage(m_path, m_ts, m_width, m_height);
+        if (m_cancelled->load(std::memory_order_relaxed))
+            return;
+
         if (img.isNull()) {
             // Return a clean dark placeholder instead of failing with a QML warning
             // if a file is unreadable or deleted while thumbnails are loading.
-            QImage placeholder(m_width, m_height, QImage::Format_RGB888);
-            placeholder.fill(QColor(28, 28, 36));
-            m_response->setResult(placeholder);
-            return;
-        }
-        {
+            img = QImage(m_width, m_height, QImage::Format_RGB888);
+            img.fill(QColor(28, 28, 36));
+        } else {
             QMutexLocker lock(m_cacheMutex);
             m_cache->insert(m_cacheKey, new QImage(img), 1);
         }
-        m_response->setResult(img);
+
+        if (m_cancelled->load(std::memory_order_relaxed))
+            return;
+
+        QPointer<FrameResponse> resp = m_response;
+        if (resp) {
+            QMetaObject::invokeMethod(
+                resp.data(),
+                [resp, img]() {
+                    if (resp)
+                        resp->setResult(img);
+                },
+                Qt::QueuedConnection);
+        }
     }
 
 private:
-    FrameResponse *m_response;
+    QPointer<FrameResponse> m_response;
+    std::shared_ptr<std::atomic<bool>> m_cancelled;
     QString m_cacheKey;
     QString m_path;
     double m_ts;
@@ -81,7 +115,8 @@ FrameImageProvider::FrameImageProvider() : m_cache(256) {
 }
 
 FrameImageProvider::~FrameImageProvider() {
-    m_pool.waitForDone(3000);
+    m_pool.clear();
+    m_pool.waitForDone(5000);
 }
 
 QQuickImageResponse *FrameImageProvider::requestImageResponse(const QString &id, const QSize &requestedSize) {
@@ -112,6 +147,6 @@ QQuickImageResponse *FrameImageProvider::requestImageResponse(const QString &id,
         }
     }
 
-    m_pool.start(new FrameTask(response, key, path, ts, w, h, &m_cacheMutex, &m_cache));
+    m_pool.start(new FrameTask(response, response->cancelToken(), key, path, ts, w, h, &m_cacheMutex, &m_cache));
     return response;
 }

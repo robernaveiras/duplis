@@ -67,27 +67,61 @@ Backend::Backend(QObject *parent, FilePicker *picker,
 
     connect(&m_scanner, &Scanner::progressChanged, this,
             [this](const QString &stage, int cur, int tot, const QString &item) {
+                const bool stageChanged = (m_scanStage != stage);
                 m_scanStage = stage;
                 m_scanCurrent = cur;
                 m_scanTotal = tot;
                 m_scanCurrentFile = item;
                 m_scanProgress = (tot > 0) ? std::clamp(static_cast<double>(cur) / tot, 0.0, 1.0) : 0.0;
+                if (stageChanged) {
+                    m_etaSamples.clear();
+                    m_scanEtaSec = -1;
+                }
+                if (tot > 0 && cur >= 0) {
+                    const qint64 nowMs = currentActiveElapsedMs();
+                    if (m_etaSamples.empty() || m_etaSamples.back().second != cur)
+                        m_etaSamples.emplace_back(nowMs, cur);
+                    while (m_etaSamples.size() > 2 && (nowMs - m_etaSamples.front().first) > 60000)
+                        m_etaSamples.pop_front();
+                }
+                updateScanClock();
                 emit scanStateChanged();
             });
+
+    m_clockTimer.setInterval(1000);
+    connect(&m_clockTimer, &QTimer::timeout, this, &Backend::updateScanClock);
 
     connect(&m_scanner, &Scanner::pausedChanged, this, [this](bool paused) {
         if (m_paused == paused)
             return;
+        if (paused) {
+            if (m_activeTimer.isValid()) {
+                m_accumElapsedMs += m_activeTimer.elapsed();
+                m_activeTimer.invalidate();
+            }
+            m_clockTimer.stop();
+        } else if (m_scanning) {
+            m_activeTimer.start();
+            m_clockTimer.start();
+        }
         m_paused = paused;
+        updateScanClock();
         emit scanStateChanged();
     });
 
     connect(&m_scanner, &Scanner::finished, this,
             [this](const QVector<DuplicateGroup> &groups, const ScanStats &stats) {
+                if (m_activeTimer.isValid()) {
+                    m_accumElapsedMs += m_activeTimer.elapsed();
+                    m_activeTimer.invalidate();
+                }
+                m_clockTimer.stop();
                 m_scanning = false;
                 m_paused = false;
                 m_scanStage = QStringLiteral("idle");
                 m_scanProgress = 1.0;
+                m_scanEtaSec = 0;
+                m_scanElapsedSec = m_accumElapsedMs / 1000;
                 m_hasScanned = true;
                 m_groups = groups;
                 m_lastStats = stats;
@@ -97,6 +131,7 @@ Backend::Backend(QObject *parent, FilePicker *picker,
                 m_filterKind = QStringLiteral("all");
                 ensureValidSelection();
                 refreshCacheStats();
+                emit scanClockChanged();
                 emit scanStateChanged();
                 emit resultsChanged();
                 emit selectionChanged();
@@ -104,18 +139,26 @@ Backend::Backend(QObject *parent, FilePicker *picker,
             });
 
     connect(&m_scanner, &Scanner::failed, this, [this](const QString &err) {
+        m_clockTimer.stop();
+        m_activeTimer.invalidate();
         m_scanning = false;
         m_paused = false;
         m_scanStage = QStringLiteral("idle");
+        m_scanEtaSec = -1;
         m_statusError = err;
+        emit scanClockChanged();
         emit scanStateChanged();
         emit statusChanged();
     });
 
     connect(&m_scanner, &Scanner::cancelled, this, [this]() {
+        m_clockTimer.stop();
+        m_activeTimer.invalidate();
         m_scanning = false;
         m_paused = false;
         m_scanStage = QStringLiteral("idle");
+        m_scanEtaSec = -1;
+        emit scanClockChanged();
         emit scanStateChanged();
     });
 }
@@ -262,7 +305,14 @@ void Backend::startScan() {
     m_scanCurrent = 0;
     m_scanTotal = 0;
     m_scanCurrentFile.clear();
+    m_accumElapsedMs = 0;
+    m_scanElapsedSec = 0;
+    m_scanEtaSec = -1;
+    m_etaSamples.clear();
+    m_activeTimer.start();
+    m_clockTimer.start();
     emit statusChanged();
+    emit scanClockChanged();
     emit scanStateChanged();
 
     ScanOptions opts;
@@ -287,9 +337,61 @@ void Backend::togglePauseScan() {
 void Backend::setPaused(bool paused) {
     if (!m_scanning || m_paused == paused)
         return;
+    if (paused) {
+        if (m_activeTimer.isValid()) {
+            m_accumElapsedMs += m_activeTimer.elapsed();
+            m_activeTimer.invalidate();
+        }
+        m_clockTimer.stop();
+    } else {
+        m_activeTimer.start();
+        m_clockTimer.start();
+    }
     m_paused = paused;
     m_scanner.setPaused(paused);
+    updateScanClock();
     emit scanStateChanged();
+}
+
+qint64 Backend::currentActiveElapsedMs() const {
+    return m_accumElapsedMs + (m_activeTimer.isValid() ? m_activeTimer.elapsed() : 0);
+}
+
+void Backend::updateScanClock() {
+    const qint64 elapsedMs = currentActiveElapsedMs();
+    const qint64 newElapsedSec = elapsedMs / 1000;
+    qint64 newEtaSec = m_scanEtaSec;
+
+    if (!m_scanning) {
+        newEtaSec = -1;
+    } else if (!m_paused) {
+        // Compute ETA from a 60-second rolling throughput window so ETA adapts
+        // quickly once initial cache hits finish and remains steady on long videos.
+        if (m_scanTotal > 0 && m_scanCurrent > 0 && m_scanCurrent < m_scanTotal && !m_etaSamples.empty()) {
+            const auto &oldest = m_etaSamples.front();
+            const qint64 deltaMs = elapsedMs - oldest.first;
+            const int deltaItems = m_scanCurrent - oldest.second;
+            if (deltaItems > 0 && deltaMs >= 1000) {
+                const double itemsPerSec = (static_cast<double>(deltaItems) * 1000.0) / deltaMs;
+                newEtaSec = std::max<qint64>(1, static_cast<qint64>(std::llround((m_scanTotal - m_scanCurrent) / itemsPerSec)));
+            } else if (elapsedMs >= 1000) {
+                const double itemsPerSec = (static_cast<double>(m_scanCurrent) * 1000.0) / elapsedMs;
+                newEtaSec = std::max<qint64>(1, static_cast<qint64>(std::llround((m_scanTotal - m_scanCurrent) / itemsPerSec)));
+            } else {
+                newEtaSec = -1;
+            }
+        } else if (m_scanTotal > 0 && m_scanCurrent >= m_scanTotal) {
+            newEtaSec = 0;
+        } else {
+            newEtaSec = -1;
+        }
+    }
+
+    if (newElapsedSec != m_scanElapsedSec || newEtaSec != m_scanEtaSec) {
+        m_scanElapsedSec = newElapsedSec;
+        m_scanEtaSec = newEtaSec;
+        emit scanClockChanged();
+    }
 }
 
 void Backend::cancelScan() {

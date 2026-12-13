@@ -4,9 +4,14 @@
 #include "models.h"
 #include "scanner.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
+
+#include <deque>
+#include <utility>
 
 class Backend : public QObject {
     Q_OBJECT
@@ -19,6 +24,8 @@ class Backend : public QObject {
     Q_PROPERTY(int scanCurrent READ scanCurrent NOTIFY scanStateChanged)
     Q_PROPERTY(int scanTotal READ scanTotal NOTIFY scanStateChanged)
     Q_PROPERTY(QString scanCurrentFile READ scanCurrentFile NOTIFY scanStateChanged)
+    Q_PROPERTY(qint64 scanElapsedSec READ scanElapsedSec NOTIFY scanClockChanged)
+    Q_PROPERTY(qint64 scanEtaSec READ scanEtaSec NOTIFY scanClockChanged)
 
     Q_PROPERTY(int minSimilarity READ minSimilarity WRITE setMinSimilarity NOTIFY optionsChanged)
     Q_PROPERTY(double minSizeMb READ minSizeMb WRITE setMinSizeMb NOTIFY optionsChanged)
@@ -74,6 +81,8 @@ public:
     int scanCurrent() const { return m_scanCurrent; }
     int scanTotal() const { return m_scanTotal; }
     QString scanCurrentFile() const { return m_scanCurrentFile; }
+    qint64 scanElapsedSec() const { return m_scanElapsedSec; }
+    qint64 scanEtaSec() const { return m_scanEtaSec; }
 
     int minSimilarity() const { return m_minSimilarity; }
     void setMinSimilarity(int value);
@@ -156,6 +165,7 @@ public:
 signals:
     void foldersChanged();
     void scanStateChanged();
+    void scanClockChanged();
     void optionsChanged();
     void aiStatusChanged();
     void resultsChanged();
@@ -170,6 +180,8 @@ private:
     void refreshCacheStats();
     void refreshAiStatus();
     void ensureValidSelection();
+    qint64 currentActiveElapsedMs() const;
+    void updateScanClock();
 
     FilePicker *m_picker = nullptr;
     Scanner m_scanner;
@@ -184,6 +196,12 @@ private:
     int m_scanCurrent = 0;
     int m_scanTotal = 0;
     QString m_scanCurrentFile;
+    qint64 m_scanElapsedSec = 0;
+    qint64 m_scanEtaSec = -1;
+    qint64 m_accumElapsedMs = 0;
+    QElapsedTimer m_activeTimer;
+    QTimer m_clockTimer;
+    std::deque<std::pair<qint64, int>> m_etaSamples;
 
     int m_minSimilarity = 78;
     double m_minSizeMb = 0.1;
