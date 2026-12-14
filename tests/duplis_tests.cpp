@@ -1011,10 +1011,25 @@ private slots:
         backend.setResultsForTesting({g});
 
         QCOMPARE(backend.selectedCount(), 1);
+        QSignalSpy groupsResetSpy(&backend, &Backend::resultsChanged);
+        QSignalSpy entriesResetSpy(&backend, &Backend::currentEntriesChanged);
         QTest::keyClick(window, Qt::Key_Space);
         QCOMPARE(backend.selectedCount(), 0);
         QTest::keyClick(window, Qt::Key_Space);
         QCOMPARE(backend.selectedCount(), 1);
+        // Selecting/toggling entries must never rebuild the group list or entry list.
+        QCOMPARE(groupsResetSpy.count(), 0);
+        QCOMPARE(entriesResetSpy.count(), 0);
+
+        // UI zoom shortcuts: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 resets to 100%.
+        QCOMPARE(backend.uiScale(), 1.0);
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QVERIFY(std::abs(backend.uiScale() - 1.1) < 1e-4);
+        QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+        QVERIFY(std::abs(backend.uiScale() - 0.9) < 1e-4);
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        QCOMPARE(backend.uiScale(), 1.0);
 
         auto *delDlg = window->findChild<QObject *>("deleteDialog");
         QVERIFY(delDlg);

@@ -132,5 +132,9 @@
     "one": "Warning: every copy in %Ln group is selected. Keep at least one copy if you do not want to lose the video.",
     "other": "Warning: every copy in %Ln groups is selected. Keep at least one copy if you do not want to lose the video."
   },
-  "Your library looks clean — no duplicates were detected.": "Your library looks clean — no duplicates were detected."
+  "Your library looks clean — no duplicates were detected.": "Your library looks clean — no duplicates were detected.",
+  "Reset zoom (Ctrl+0)": "Reset zoom (Ctrl+0)",
+  "Zoom in (Ctrl++)": "Zoom in (Ctrl++)",
+  "Zoom interface in, out, or reset": "Zoom interface in, out, or reset",
+  "Zoom out (Ctrl+-)": "Zoom out (Ctrl+-)"
 }

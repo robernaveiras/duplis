@@ -164,5 +164,9 @@
     "many": "تحذير: تم تحديد كل النسخ في %Ln مجموعة. احتفظ بنسخة واحدة على الأقل حتى لا تفقد مقاطع الفيديو.",
     "other": "تحذير: تم تحديد كل النسخ في %Ln مجموعة. احتفظ بنسخة واحدة على الأقل حتى لا تفقد مقاطع الفيديو."
   },
-  "Your library looks clean — no duplicates were detected.": "مكتبتك نظيفة — لم يتم اكتشاف أي مكررات."
+  "Your library looks clean — no duplicates were detected.": "مكتبتك نظيفة — لم يتم اكتشاف أي مكررات.",
+  "Reset zoom (Ctrl+0)": "إعادة تعيين التكبير (Ctrl+0)",
+  "Zoom in (Ctrl++)": "تكبير الواجهة (Ctrl++)",
+  "Zoom interface in, out, or reset": "تكبير أو تصغير أو إعادة تعيين الواجهة",
+  "Zoom out (Ctrl+-)": "تصغير الواجهة (Ctrl+-)"
 }

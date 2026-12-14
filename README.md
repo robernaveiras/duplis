@@ -33,6 +33,7 @@ Exact and similar video duplicate finder for the Omarchy desktop. Finds byte-ide
 | `Delete` | Move selected files to Trash |
 | `Shift+Delete` | Delete selected files permanently |
 | `R` | Back to scan setup |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom interface in, out, or reset (also `Ctrl + Wheel`) |
 | `?` | Show or hide shortcuts |
 | `Q` | Quit |
 

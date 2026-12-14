@@ -132,5 +132,9 @@
     "one": "Aviso: están seleccionadas todas las copias de %Ln grupo. Conserva al menos una si no quieres perder el vídeo.",
     "other": "Aviso: están seleccionadas todas las copias de %Ln grupos. Conserva al menos una si no quieres perder los vídeos."
   },
-  "Your library looks clean — no duplicates were detected.": "Tu biblioteca está limpia: no se detectaron duplicados."
+  "Your library looks clean — no duplicates were detected.": "Tu biblioteca está limpia: no se detectaron duplicados.",
+  "Reset zoom (Ctrl+0)": "Restablecer zoom (Ctrl+0)",
+  "Zoom in (Ctrl++)": "Aumentar zoom (Ctrl++)",
+  "Zoom interface in, out, or reset": "Aumentar, disminuir o restablecer el zoom",
+  "Zoom out (Ctrl+-)": "Disminuir zoom (Ctrl+-)"
 }

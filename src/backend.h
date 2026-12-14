@@ -43,10 +43,12 @@ class Backend : public QObject {
 
     Q_PROPERTY(QString filterKind READ filterKind WRITE setFilterKind NOTIFY resultsChanged)
     Q_PROPERTY(QVariantList groups READ groups NOTIFY resultsChanged)
-    Q_PROPERTY(int currentGroupIndex READ currentGroupIndex WRITE setCurrentGroupIndex NOTIFY selectionChanged)
+    Q_PROPERTY(int currentGroupIndex READ currentGroupIndex WRITE setCurrentGroupIndex NOTIFY currentGroupChanged)
     Q_PROPERTY(int currentEntryIndex READ currentEntryIndex WRITE setCurrentEntryIndex NOTIFY selectionChanged)
-    Q_PROPERTY(QVariantList currentEntries READ currentEntries NOTIFY selectionChanged)
+    Q_PROPERTY(QVariantList currentEntries READ currentEntries NOTIFY currentEntriesChanged)
+    Q_PROPERTY(QVariantList currentEntrySelection READ currentEntrySelection NOTIFY selectionChanged)
     Q_PROPERTY(QVariantList compareFrames READ compareFrames NOTIFY selectionChanged)
+    Q_PROPERTY(double uiScale READ uiScale WRITE setUiScale NOTIFY uiScaleChanged)
 
     Q_PROPERTY(bool hasResults READ hasResults NOTIFY resultsChanged)
     Q_PROPERTY(int totalGroups READ totalGroups NOTIFY resultsChanged)
@@ -113,7 +115,10 @@ public:
     int currentEntryIndex() const { return m_currentEntryIndex; }
     void setCurrentEntryIndex(int index);
     QVariantList currentEntries() const;
+    QVariantList currentEntrySelection() const;
     QVariantList compareFrames() const;
+    double uiScale() const { return m_uiScale; }
+    void setUiScale(double scale);
 
     bool hasResults() const { return m_hasScanned; }
     int totalGroups() const { return m_groups.size(); }
@@ -157,6 +162,9 @@ public:
     Q_INVOKABLE void openFolderExternal(const QString &path);
     Q_INVOKABLE void clearCache();
     Q_INVOKABLE void clearError();
+    Q_INVOKABLE void zoomIn();
+    Q_INVOKABLE void zoomOut();
+    Q_INVOKABLE void resetZoom();
 
     Q_INVOKABLE QString formatSize(qint64 bytes) const;
     Q_INVOKABLE QString formatTime(double seconds) const;
@@ -169,7 +177,10 @@ signals:
     void optionsChanged();
     void aiStatusChanged();
     void resultsChanged();
+    void currentGroupChanged();
+    void currentEntriesChanged();
     void selectionChanged();
+    void uiScaleChanged();
     void cacheChanged();
     void statusChanged();
     void scanCompleted();
@@ -223,6 +234,8 @@ private:
     ScanStats m_lastStats;
     int m_currentGroupIndex = -1;
     int m_currentEntryIndex = 1;
+    double m_uiScale = 1.0;
+    bool m_persistSettings = true;
 
     int m_cacheCount = 0;
     qint64 m_cacheBytes = 0;

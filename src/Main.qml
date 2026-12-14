@@ -90,7 +90,16 @@ ApplicationWindow {
 
     // Boosts mouse wheel scrolling speed across Flickables/ListViews (especially
     // noticeable on Wayland with high-resolution mice like the Logitech MX Master 3).
+    // Holding Ctrl while scrolling zooms the interface instead.
     function scrollByWheel(flickable, event, pxPerNotch) {
+        if (event.modifiers & Qt.ControlModifier) {
+            if (event.angleDelta && event.angleDelta.y > 0)
+                backend.zoomIn()
+            else if (event.angleDelta && event.angleDelta.y < 0)
+                backend.zoomOut()
+            event.accepted = true
+            return
+        }
         if (!flickable || flickable.contentHeight <= flickable.height) {
             event.accepted = false
             return
@@ -207,6 +216,18 @@ ApplicationWindow {
         onActivated: helpPopup.opened ? helpPopup.close() : helpPopup.open()
     }
     Shortcut {
+        sequences: [StandardKey.ZoomIn, "Ctrl+="]
+        onActivated: backend.zoomIn()
+    }
+    Shortcut {
+        sequences: [StandardKey.ZoomOut]
+        onActivated: backend.zoomOut()
+    }
+    Shortcut {
+        sequence: "Ctrl+0"
+        onActivated: backend.resetZoom()
+    }
+    Shortcut {
         sequence: "Q"
         enabled: !win.dialogOpen
         onActivated: {
@@ -218,9 +239,27 @@ ApplicationWindow {
     }
 
     Item {
-        anchors.fill: parent
+        id: scaledRoot
+        x: 0
+        y: 0
+        width: parent.width / backend.uiScale
+        height: parent.height / backend.uiScale
+        scale: backend.uiScale
+        transformOrigin: Item.TopLeft
         LayoutMirroring.enabled: win.rightToLeft
         LayoutMirroring.childrenInherit: true
+
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            acceptedModifiers: Qt.ControlModifier
+            onWheel: function(event) {
+                if (event.angleDelta.y > 0)
+                    backend.zoomIn()
+                else if (event.angleDelta.y < 0)
+                    backend.zoomOut()
+                event.accepted = true
+            }
+        }
 
         ColumnLayout {
             anchors.fill: parent
@@ -316,6 +355,42 @@ ApplicationWindow {
                                         color: theme.colors.muted || theme.foreground
                                         wrapMode: Text.Wrap
                                         font.pixelSize: 13
+                                    }
+                                }
+
+                                RowLayout {
+                                    spacing: 2
+
+                                    Button {
+                                        text: "−"
+                                        flat: true
+                                        implicitWidth: 32
+                                        enabled: backend.uiScale > 0.71
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Zoom out (Ctrl+-)")
+                                        onClicked: backend.zoomOut()
+                                    }
+
+                                    Button {
+                                        text: Math.round(backend.uiScale * 100) + "%"
+                                        flat: true
+                                        implicitWidth: 54
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Reset zoom (Ctrl+0)")
+                                        onClicked: backend.resetZoom()
+                                    }
+
+                                    Button {
+                                        text: "+"
+                                        flat: true
+                                        implicitWidth: 32
+                                        enabled: backend.uiScale < 1.49
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Zoom in (Ctrl++)")
+                                        onClicked: backend.zoomIn()
                                     }
                                 }
 
@@ -790,6 +865,42 @@ ApplicationWindow {
                                     onClicked: backend.resetToSetup()
                                 }
 
+                                RowLayout {
+                                    spacing: 0
+
+                                    Button {
+                                        text: "−"
+                                        flat: true
+                                        implicitWidth: 30
+                                        enabled: backend.uiScale > 0.71
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Zoom out (Ctrl+-)")
+                                        onClicked: backend.zoomOut()
+                                    }
+
+                                    Button {
+                                        text: Math.round(backend.uiScale * 100) + "%"
+                                        flat: true
+                                        implicitWidth: 50
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Reset zoom (Ctrl+0)")
+                                        onClicked: backend.resetZoom()
+                                    }
+
+                                    Button {
+                                        text: "+"
+                                        flat: true
+                                        implicitWidth: 30
+                                        enabled: backend.uiScale < 1.49
+                                        Material.roundedScale: theme.radius
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Zoom in (Ctrl++)")
+                                        onClicked: backend.zoomIn()
+                                    }
+                                }
+
                                 Button {
                                     text: "?"
                                     flat: true
@@ -1019,7 +1130,9 @@ ApplicationWindow {
                                                     spacing: 8
 
                                                     CheckBox {
-                                                        checked: modelData.selected
+                                                        checked: index < backend.currentEntrySelection.length
+                                                            ? backend.currentEntrySelection[index]
+                                                            : modelData.selected
                                                         Material.roundedScale: theme.radius
                                                         onToggled: backend.toggleEntrySelected(index)
                                                     }
@@ -1279,6 +1392,7 @@ ApplicationWindow {
     DeleteDialog {
         id: deleteDialog
         objectName: "deleteDialog"
+        scale: backend.uiScale
         rightToLeft: win.rightToLeft
         onConfirmed: function(permanent) {
             backend.deleteSelected(permanent)
@@ -1351,6 +1465,7 @@ ApplicationWindow {
         id: quitDialog
         anchors.centerIn: Overlay.overlay
         width: 400
+        scale: backend.uiScale
         modal: true
         title: qsTr("Scan in progress")
         Material.roundedScale: theme.radius
@@ -1405,6 +1520,7 @@ ApplicationWindow {
         id: helpPopup
         objectName: "helpPopup"
         anchors.centerIn: Overlay.overlay
+        scale: backend.uiScale
         modal: true
         focus: true
         padding: 24
@@ -1440,6 +1556,7 @@ ApplicationWindow {
                     { key: "Delete", desc: qsTr("Move selected files to Trash") },
                     { key: "Shift+Delete", desc: qsTr("Delete selected files permanently") },
                     { key: "R", desc: qsTr("Back to scan setup") },
+                    { key: "Ctrl++ / Ctrl+- / Ctrl+0", desc: qsTr("Zoom interface in, out, or reset") },
                     { key: "?", desc: qsTr("Show or hide shortcuts") },
                     { key: "Q", desc: qsTr("Quit") }
                 ]
@@ -1450,7 +1567,7 @@ ApplicationWindow {
                     required property var modelData
 
                     Label {
-                        Layout.preferredWidth: 110
+                        Layout.preferredWidth: 165
                         text: modelData.key
                         font.weight: Font.Bold
                         color: theme.accent

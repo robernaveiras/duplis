@@ -132,5 +132,9 @@
     "one": "Advarsel: alle kopier i %Ln gruppe er valgt. Behold mindst én kopi for ikke at miste videoen.",
     "other": "Advarsel: alle kopier i %Ln grupper er valgt. Behold mindst én kopi for ikke at miste videoerne."
   },
-  "Your library looks clean — no duplicates were detected.": "Dit bibliotek ser rent ud — ingen dubletter blev fundet."
+  "Your library looks clean — no duplicates were detected.": "Dit bibliotek ser rent ud — ingen dubletter blev fundet.",
+  "Reset zoom (Ctrl+0)": "Nulstil zoom (Ctrl+0)",
+  "Zoom in (Ctrl++)": "Zoom ind (Ctrl++)",
+  "Zoom interface in, out, or reset": "Zoom ind, ud eller nulstil brugerfladen",
+  "Zoom out (Ctrl+-)": "Zoom ud (Ctrl+-)"
 }

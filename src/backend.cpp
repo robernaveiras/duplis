@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSettings>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -42,7 +43,12 @@ Backend::Backend(QObject *parent, FilePicker *picker,
     : QObject(parent),
       m_picker(picker ? picker : new PortalFilePicker(this)),
       m_cachePath(cachePath.isEmpty() ? FingerprintCache::defaultCachePath() : cachePath),
-      m_modelPath(modelPath.isEmpty() ? AiVerifier::defaultModelPath() : modelPath) {
+      m_modelPath(modelPath.isEmpty() ? AiVerifier::defaultModelPath() : modelPath),
+      m_persistSettings(cachePath.isEmpty() && modelPath.isEmpty()) {
+    if (m_persistSettings) {
+        QSettings settings(QStringLiteral("duplis"), QStringLiteral("duplis"));
+        m_uiScale = std::clamp(settings.value(QStringLiteral("uiScale"), 1.0).toDouble(), 0.70, 1.50);
+    }
     const FfmpegExtractor::HardwareInfo hw = FfmpegExtractor::detectHardware();
     m_hasGpu = hw.hasCudaHwaccel && !hw.gpuNames.isEmpty();
     if (m_hasGpu) {
@@ -134,6 +140,8 @@ Backend::Backend(QObject *parent, FilePicker *picker,
                 emit scanClockChanged();
                 emit scanStateChanged();
                 emit resultsChanged();
+                emit currentGroupChanged();
+                emit currentEntriesChanged();
                 emit selectionChanged();
                 emit scanCompleted();
             });
@@ -248,6 +256,8 @@ void Backend::setFilterKind(const QString &kind) {
     m_filterKind = kind;
     ensureValidSelection();
     emit resultsChanged();
+    emit currentGroupChanged();
+    emit currentEntriesChanged();
     emit selectionChanged();
 }
 
@@ -480,6 +490,8 @@ void Backend::setCurrentGroupIndex(int index) {
         return;
     m_currentGroupIndex = clamped;
     m_currentEntryIndex = (clamped >= 0 && m_groups[indices[clamped]].entries.size() >= 2) ? 1 : 0;
+    emit currentGroupChanged();
+    emit currentEntriesChanged();
     emit selectionChanged();
 }
 
@@ -538,6 +550,18 @@ QVariantList Backend::currentEntries() const {
         map.insert(QStringLiteral("bestLarger"), e.bestLarger);
         list.append(map);
     }
+    return list;
+}
+
+QVariantList Backend::currentEntrySelection() const {
+    QVariantList list;
+    const int gIdx = realGroupIndex(m_currentGroupIndex);
+    if (gIdx < 0)
+        return list;
+    const DuplicateGroup &g = m_groups[gIdx];
+    list.reserve(g.entries.size());
+    for (const DuplicateEntry &e : g.entries)
+        list.append(e.selected);
     return list;
 }
 
@@ -645,6 +669,8 @@ void Backend::setResultsForTesting(const QVector<DuplicateGroup> &groups, const 
         Scorer::applySelectionRule(g, Scorer::SelectionRule::KeepBest);
     ensureValidSelection();
     emit resultsChanged();
+    emit currentGroupChanged();
+    emit currentEntriesChanged();
     emit selectionChanged();
 }
 
@@ -656,7 +682,8 @@ void Backend::toggleEntrySelected(int entryIndex) {
     if (entryIndex < 0 || entryIndex >= g.entries.size())
         return;
     g.entries[entryIndex].selected = !g.entries[entryIndex].selected;
-    emit resultsChanged();
+    // Do NOT emit resultsChanged() or currentEntriesChanged(): keeps both the
+    // left group list and right entry list anchored at their exact scroll positions.
     emit selectionChanged();
 }
 
@@ -665,14 +692,12 @@ void Backend::applyRuleToCurrentGroup(int rule) {
     if (gIdx < 0)
         return;
     Scorer::applySelectionRule(m_groups[gIdx], static_cast<Scorer::SelectionRule>(rule));
-    emit resultsChanged();
     emit selectionChanged();
 }
 
 void Backend::applyRuleToAllGroups(int rule) {
     for (DuplicateGroup &g : m_groups)
         Scorer::applySelectionRule(g, static_cast<Scorer::SelectionRule>(rule));
-    emit resultsChanged();
     emit selectionChanged();
 }
 
@@ -724,6 +749,8 @@ bool Backend::deleteSelected(bool permanent) {
     ensureValidSelection();
     emit statusChanged();
     emit resultsChanged();
+    emit currentGroupChanged();
+    emit currentEntriesChanged();
     emit selectionChanged();
     return failures.isEmpty();
 }
@@ -750,6 +777,30 @@ void Backend::clearError() {
         return;
     m_statusError.clear();
     emit statusChanged();
+}
+
+void Backend::setUiScale(double scale) {
+    const double rounded = std::round(std::clamp(scale, 0.70, 1.50) * 20.0) / 20.0;
+    if (std::abs(m_uiScale - rounded) < 1e-4)
+        return;
+    m_uiScale = rounded;
+    if (m_persistSettings) {
+        QSettings settings(QStringLiteral("duplis"), QStringLiteral("duplis"));
+        settings.setValue(QStringLiteral("uiScale"), m_uiScale);
+    }
+    emit uiScaleChanged();
+}
+
+void Backend::zoomIn() {
+    setUiScale(m_uiScale + 0.10);
+}
+
+void Backend::zoomOut() {
+    setUiScale(m_uiScale - 0.10);
+}
+
+void Backend::resetZoom() {
+    setUiScale(1.0);
 }
 
 QString Backend::formatSize(qint64 bytes) const {
