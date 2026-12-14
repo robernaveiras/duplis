@@ -566,6 +566,42 @@ private slots:
         QVERIFY2(elapsedMs < 3000, qPrintable(QString("LSH matching too slow: %1 ms").arg(elapsedMs)));
     }
 
+    void singlePassMediaAndDiskDetectionWorkCleanly() {
+        QTemporaryDir dir;
+        const QString vid = dir.filePath("single_pass.mp4");
+        QVERIFY(generateBaseVideo(vid, 8, 480, 270, "22"));
+
+        const FfmpegExtractor::DiskInfo disk = FfmpegExtractor::detectDisk(vid);
+        QVERIFY(!disk.deviceKey.isEmpty());
+
+        int acquired = 0;
+        int released = 0;
+        FfmpegExtractor::GpuAllocator alloc;
+        alloc.acquire = [&]() { ++acquired; return -1; };
+        alloc.release = [&](int) { ++released; };
+
+        QVector<FrameSignature> frames;
+        QString pcmPath;
+        QVERIFY(FfmpegExtractor::extractMediaSinglePass(vid, 8.0, true, alloc, frames, pcmPath));
+        QVERIFY(frames.size() >= 8);
+        QCOMPARE(acquired, 1);
+        QCOMPARE(released, 0);  // release only fires for gpuIdx >= 0
+        QVERIFY(!pcmPath.isEmpty());
+        QVERIFY(QFileInfo::exists(pcmPath));
+
+        QVector<uint32_t> singlePassAud;
+        double singleStep = 0.0;
+        QVERIFY(FfmpegExtractor::fingerprintAudioFromPcm11k(pcmPath, singlePassAud, singleStep));
+        // Temporary RAM PCM file must be deleted after fingerprinting.
+        QVERIFY(!QFileInfo::exists(pcmPath));
+
+        QVector<uint32_t> directAud;
+        double directStep = 0.0;
+        QVERIFY(FfmpegExtractor::extractAudio(vid, directAud, directStep));
+        QCOMPARE(singleStep, directStep);
+        QCOMPARE(singlePassAud, directAud);
+    }
+
     void audioFingerprintRescuesHeavilyAlteredVisuals() {
         QTemporaryDir dir;
         const QString orig = dir.filePath("orig_audio.mp4");

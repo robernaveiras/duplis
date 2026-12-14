@@ -2,6 +2,8 @@
 
 #include "fingerprint.h"
 
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -9,6 +11,8 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QStorageInfo>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -98,10 +102,41 @@ double parseFraction(const QString &str) {
     return str.toDouble();
 }
 
-// Fast keyframe-only pass (-discard nokey drops non-keyframe packets before
-// decoding, ~1.7x faster than -skip_frame nokey) with exact container pts_time
-// parsed from ffmpeg's showinfo filter.
+QString makeRamTempPcmPath() {
+    const QFileInfo shm(QStringLiteral("/dev/shm"));
+    const QString dir = (shm.exists() && shm.isDir() && shm.isWritable())
+                            ? QStringLiteral("/dev/shm")
+                            : QDir::tempPath();
+    return dir + QStringLiteral("/duplis_aud_") +
+           QUuid::createUuid().toString(QUuid::Id128) + QStringLiteral(".pcm");
+}
+
+bool parseFpcalcOutput(const QByteArray &out, QVector<uint32_t> &outSubprints, double &outStepSec) {
+    const QString text = QString::fromUtf8(out);
+    for (const QString &line : text.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QStringLiteral("FINGERPRINT="))) {
+            const QString list = line.mid(12).trimmed();
+            const QStringList parts = list.split(QLatin1Char(','), Qt::SkipEmptyParts);
+            outSubprints.clear();
+            outSubprints.reserve(parts.size());
+            for (const QString &p : parts) {
+                bool ok = false;
+                const qint64 v = p.toLongLong(&ok);
+                if (ok)
+                    outSubprints.append(static_cast<uint32_t>(static_cast<int32_t>(v)));
+            }
+            outStepSec = 0.1238;
+            if (!outSubprints.isEmpty())
+                return true;
+        }
+    }
+    return false;
+}
+
+// Fast keyframe-only pass (-discard:v nokey drops non-keyframe video packets
+// before decoding while keeping audio intact for single-pass extraction).
 bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
+                               const QString &audioPcmOut,
                                QVector<FrameSignature> &outFrames,
                                ScanControl *control) {
     if (control && control->waitIfPaused())
@@ -109,9 +144,11 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
     QStringList args;
     args << QStringLiteral("-hide_banner")
          << QStringLiteral("-nostdin")
+         << QStringLiteral("-y")
          << QStringLiteral("-threads") << QStringLiteral("2")
-         << QStringLiteral("-discard") << QStringLiteral("nokey")
+         << QStringLiteral("-discard:v") << QStringLiteral("nokey")
          << QStringLiteral("-i") << path
+         << QStringLiteral("-map") << QStringLiteral("0:v:0")
          << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn")
          << QStringLiteral("-fps_mode") << QStringLiteral("passthrough")
          << QStringLiteral("-vf")
@@ -119,6 +156,15 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
          << QStringLiteral("-pix_fmt") << QStringLiteral("rgb24")
          << QStringLiteral("-f") << QStringLiteral("rawvideo")
          << QStringLiteral("pipe:1");
+    if (!audioPcmOut.isEmpty()) {
+        args << QStringLiteral("-map") << QStringLiteral("0:a:0?")
+             << QStringLiteral("-vn") << QStringLiteral("-sn") << QStringLiteral("-dn")
+             << QStringLiteral("-t") << QStringLiteral("600")
+             << QStringLiteral("-ac") << QStringLiteral("1")
+             << QStringLiteral("-ar") << QStringLiteral("11025")
+             << QStringLiteral("-f") << QStringLiteral("s16le")
+             << audioPcmOut;
+    }
 
     QProcess proc;
     proc.start(QStringLiteral("ffmpeg"), args);
@@ -212,6 +258,7 @@ bool decodeKeyframesWithFfmpeg(const QString &path, double durationSec,
 }
 
 bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
+                            const QString &audioPcmOut,
                             QVector<FrameSignature> &outFrames,
                             ScanControl *control) {
     if (control && control->waitIfPaused())
@@ -220,8 +267,9 @@ bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
     args << QStringLiteral("-hide_banner")
          << QStringLiteral("-loglevel") << QStringLiteral("error")
          << QStringLiteral("-nostdin")
-         // Skipping non-reference B-frames halves decode work with zero loss at <= 2 fps.
-         << QStringLiteral("-skip_frame") << QStringLiteral("noref");
+         << QStringLiteral("-y")
+         // Skipping non-reference B-frames halves video decode work while leaving audio untouched.
+         << QStringLiteral("-skip_frame:v") << QStringLiteral("noref");
     if (gpuIndex >= 0) {
         args << QStringLiteral("-hwaccel") << QStringLiteral("cuda")
              << QStringLiteral("-hwaccel_device") << QString::number(gpuIndex);
@@ -229,6 +277,7 @@ bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
         args << QStringLiteral("-threads") << QStringLiteral("2");
     }
     args << QStringLiteral("-i") << path
+         << QStringLiteral("-map") << QStringLiteral("0:v:0")
          << QStringLiteral("-an") << QStringLiteral("-sn") << QStringLiteral("-dn")
          << QStringLiteral("-vf")
          << QStringLiteral("fps=%1:round=up,scale=%2:%3:flags=fast_bilinear")
@@ -238,6 +287,15 @@ bool decodeFramesWithFfmpeg(const QString &path, double sampleFps, int gpuIndex,
          << QStringLiteral("-pix_fmt") << QStringLiteral("rgb24")
          << QStringLiteral("-f") << QStringLiteral("rawvideo")
          << QStringLiteral("pipe:1");
+    if (!audioPcmOut.isEmpty()) {
+        args << QStringLiteral("-map") << QStringLiteral("0:a:0?")
+             << QStringLiteral("-vn") << QStringLiteral("-sn") << QStringLiteral("-dn")
+             << QStringLiteral("-t") << QStringLiteral("600")
+             << QStringLiteral("-ac") << QStringLiteral("1")
+             << QStringLiteral("-ar") << QStringLiteral("11025")
+             << QStringLiteral("-f") << QStringLiteral("s16le")
+             << audioPcmOut;
+    }
 
     QProcess proc;
     proc.start(QStringLiteral("ffmpeg"), args);
@@ -411,11 +469,41 @@ bool probeVideo(const QString &path, VideoInfo &out, ScanControl *control) {
     return true;
 }
 
+DiskInfo detectDisk(const QString &filePath) {
+    DiskInfo info;
+    const QStorageInfo storage(filePath);
+    QString dev = QString::fromUtf8(storage.device());
+    if (dev.startsWith(QStringLiteral("/dev/"))) {
+        const QString canon = QFileInfo(dev).canonicalFilePath();
+        if (!canon.isEmpty())
+            dev = canon;
+        QString name = QFileInfo(dev).fileName();
+        // Map partition names to parent block device: nvme0n1p2 -> nvme0n1, sdd1 -> sdd.
+        static const QRegularExpression nvmePartRe(QStringLiteral("^(nvme\\d+n\\d+)p\\d+$"));
+        static const QRegularExpression mmcPartRe(QStringLiteral("^(mmcblk\\d+)p\\d+$"));
+        static const QRegularExpression sdPartRe(QStringLiteral("^([a-z]+)\\d+$"));
+        if (auto m = nvmePartRe.match(name); m.hasMatch())
+            name = m.captured(1);
+        else if (auto m = mmcPartRe.match(name); m.hasMatch())
+            name = m.captured(1);
+        else if (auto m = sdPartRe.match(name); m.hasMatch())
+            name = m.captured(1);
+
+        info.deviceKey = name;
+        QFile rotaFile(QStringLiteral("/sys/block/%1/queue/rotational").arg(name));
+        if (rotaFile.open(QIODevice::ReadOnly))
+            info.rotational = (rotaFile.readAll().trimmed() == "1");
+    } else {
+        info.deviceKey = storage.rootPath().isEmpty() ? QStringLiteral("default") : storage.rootPath();
+    }
+    return info;
+}
+
 bool extractFrames(const QString &path, double durationSec, int gpuIndex,
                    QVector<FrameSignature> &outFrames,
                    ScanControl *control) {
     if (durationSec > 90.0) {
-        if (decodeKeyframesWithFfmpeg(path, durationSec, outFrames, control))
+        if (decodeKeyframesWithFfmpeg(path, durationSec, {}, outFrames, control))
             return true;
         if (control && control->isCancelled())
             return false;
@@ -430,12 +518,136 @@ bool extractFrames(const QString &path, double durationSec, int gpuIndex,
         sampleFps = std::min(4.0, 12.0 / durationSec);
 
     if (gpuIndex >= 0) {
-        if (decodeFramesWithFfmpeg(path, sampleFps, gpuIndex, outFrames, control))
+        if (decodeFramesWithFfmpeg(path, sampleFps, gpuIndex, {}, outFrames, control))
             return true;
         if (control && control->isCancelled())
             return false;
     }
-    return decodeFramesWithFfmpeg(path, sampleFps, -1, outFrames, control);
+    return decodeFramesWithFfmpeg(path, sampleFps, -1, {}, outFrames, control);
+}
+
+bool extractMediaSinglePass(const QString &path, double durationSec, bool wantAudio,
+                            const GpuAllocator &gpuAlloc,
+                            QVector<FrameSignature> &outFrames,
+                            QString &outAudioPcmPath,
+                            ScanControl *control) {
+    outAudioPcmPath.clear();
+    const QString pcmPath = wantAudio ? makeRamTempPcmPath() : QString();
+    auto hasValidPcm = [&]() {
+        return !pcmPath.isEmpty() && QFileInfo::exists(pcmPath) && QFileInfo(pcmPath).size() > 4096;
+    };
+
+    // Fast path for long videos (> 90 s): single sequential disk read extracts
+    // both keyframes and 11025 Hz mono audio PCM without consuming a GPU slot.
+    if (durationSec > 90.0) {
+        if (decodeKeyframesWithFfmpeg(path, durationSec, pcmPath, outFrames, control)) {
+            if (hasValidPcm())
+                outAudioPcmPath = pcmPath;
+            else if (!pcmPath.isEmpty())
+                QFile::remove(pcmPath);
+            return true;
+        }
+        if (control && control->isCancelled()) {
+            if (!pcmPath.isEmpty())
+                QFile::remove(pcmPath);
+            return false;
+        }
+    }
+
+    // Dense path (short clips <= 90 s or sparse-GOP fallback): dynamically acquire
+    // any free NVIDIA GPU NVDEC slot so GPUs never sit idle during dense decoding.
+    double sampleFps = 1.0;
+    if (durationSec > 1800.0)
+        sampleFps = 0.25;
+    else if (durationSec > 600.0)
+        sampleFps = 0.5;
+    else if (durationSec > 0.5 && durationSec < 12.0)
+        sampleFps = std::min(4.0, 12.0 / durationSec);
+
+    const QString denseAudioOut = (wantAudio && !hasValidPcm()) ? pcmPath : QString();
+    const int gpuIdx = gpuAlloc.acquire ? gpuAlloc.acquire() : -1;
+    struct GpuReleaseGuard {
+        const GpuAllocator &alloc;
+        int idx;
+        ~GpuReleaseGuard() {
+            if (idx >= 0 && alloc.release)
+                alloc.release(idx);
+        }
+    } guard{gpuAlloc, gpuIdx};
+
+    bool ok = false;
+    if (gpuIdx >= 0) {
+        ok = decodeFramesWithFfmpeg(path, sampleFps, gpuIdx, denseAudioOut, outFrames, control);
+        if (!ok && control && control->isCancelled()) {
+            if (!pcmPath.isEmpty())
+                QFile::remove(pcmPath);
+            return false;
+        }
+    }
+    if (!ok) {
+        const QString cpuAudioOut = (wantAudio && !hasValidPcm()) ? pcmPath : QString();
+        ok = decodeFramesWithFfmpeg(path, sampleFps, -1, cpuAudioOut, outFrames, control);
+    }
+
+    if (ok && hasValidPcm()) {
+        outAudioPcmPath = pcmPath;
+    } else if (!pcmPath.isEmpty()) {
+        QFile::remove(pcmPath);
+    }
+    return ok;
+}
+
+bool fingerprintAudioFromPcm11k(const QString &pcmPath,
+                                QVector<uint32_t> &outSubprints, double &outStepSec,
+                                ScanControl *control) {
+    outSubprints.clear();
+    if (pcmPath.isEmpty() || !QFileInfo::exists(pcmPath))
+        return false;
+
+    struct Cleanup {
+        QString p;
+        ~Cleanup() { QFile::remove(p); }
+    } cleanup{pcmPath};
+
+    const HardwareInfo hw = detectHardware();
+    if (hw.hasFpcalc) {
+        QByteArray out;
+        const QStringList args = {
+            QStringLiteral("-raw"),
+            QStringLiteral("-format"), QStringLiteral("s16le"),
+            QStringLiteral("-rate"), QStringLiteral("11025"),
+            QStringLiteral("-channels"), QStringLiteral("1"),
+            QStringLiteral("-length"), QStringLiteral("600"),
+            pcmPath,
+        };
+        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, control) &&
+            parseFpcalcOutput(out, outSubprints, outStepSec)) {
+            return true;
+        }
+    }
+
+    if (control && control->isCancelled())
+        return false;
+
+    // Fallback: resample RAM PCM to 8 kHz via ffmpeg for internal spectral fingerprinting.
+    QByteArray pcm8k;
+    const QStringList args = {
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"), QStringLiteral("error"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-f"), QStringLiteral("s16le"),
+        QStringLiteral("-ar"), QStringLiteral("11025"),
+        QStringLiteral("-ac"), QStringLiteral("1"),
+        QStringLiteral("-i"), pcmPath,
+        QStringLiteral("-ar"), QStringLiteral("8000"),
+        QStringLiteral("-f"), QStringLiteral("s16le"),
+        QStringLiteral("pipe:1"),
+    };
+    if (!runProcessCancelable(QStringLiteral("ffmpeg"), args, pcm8k, 30000, control))
+        return false;
+    outSubprints = Fingerprint::computeAudioFromPcm8k(pcm8k);
+    outStepSec = 0.25;
+    return !outSubprints.isEmpty();
 }
 
 bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &outStepSec,
@@ -450,24 +662,9 @@ bool extractAudio(const QString &path, QVector<uint32_t> &outSubprints, double &
             QStringLiteral("-length"), QStringLiteral("600"),
             path,
         };
-        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, control)) {
-            const QString text = QString::fromUtf8(out);
-            for (const QString &line : text.split(QLatin1Char('\n'))) {
-                if (line.startsWith(QStringLiteral("FINGERPRINT="))) {
-                    const QString list = line.mid(12).trimmed();
-                    const QStringList parts = list.split(QLatin1Char(','), Qt::SkipEmptyParts);
-                    outSubprints.reserve(parts.size());
-                    for (const QString &p : parts) {
-                        bool ok = false;
-                        const qint64 v = p.toLongLong(&ok);
-                        if (ok)
-                            outSubprints.append(static_cast<uint32_t>(static_cast<int32_t>(v)));
-                    }
-                    outStepSec = 0.1238;
-                    if (!outSubprints.isEmpty())
-                        return true;
-                }
-            }
+        if (runProcessCancelable(QStringLiteral("fpcalc"), args, out, 30000, control) &&
+            parseFpcalcOutput(out, outSubprints, outStepSec)) {
+            return true;
         }
     }
 

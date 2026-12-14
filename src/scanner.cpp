@@ -8,12 +8,16 @@
 
 #include <QDirIterator>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QMutex>
 #include <QSet>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <vector>
 
 Scanner::Scanner(QObject *parent) : QObject(parent) {}
@@ -227,12 +231,127 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
             exactSiblings[exactRep[i]].append(i);
     }
 
-    // Stage 3: Parallel metadata + fingerprint extraction on unique representatives,
-    // with balanced GPU+CPU worker pool and batched SQLite cache commits.
+    // Stage 3: Per-device HDD/SSD scheduling, dynamic NVIDIA GPU NVDEC slot pool,
+    // single-pass video+audio extraction, and timed/batched SQLite cache commits.
     QVector<VideoInfo> videos(totalFiles);
     QVector<bool> okFlags(totalFiles, false);
 
-    std::atomic<int> nextWork{0};
+    // Group work items by physical block device so spinning HDDs (rotational=1)
+    // run pure sequential reads (1 active reader/HDD) while SSDs/NVMe run full
+    // parallelism, and multiple drives run concurrently without thrashing.
+    struct DeviceQueue {
+        QString key;
+        bool rotational = false;
+        int maxActive = 6;
+        int active = 0;
+        QVector<int> items;
+        int head = 0;
+    };
+
+    QHash<QString, FfmpegExtractor::DiskInfo> dirDiskCache;
+    QHash<QString, int> deviceToQueueIdx;
+    QVector<DeviceQueue> deviceQueues;
+
+    for (int idx : workIndices) {
+        const QString dirPath = QFileInfo(files[idx]).absolutePath();
+        auto dit = dirDiskCache.find(dirPath);
+        if (dit == dirDiskCache.end())
+            dit = dirDiskCache.insert(dirPath, FfmpegExtractor::detectDisk(files[idx]));
+        const FfmpegExtractor::DiskInfo &dinfo = dit.value();
+
+        int qIdx = deviceToQueueIdx.value(dinfo.deviceKey, -1);
+        if (qIdx < 0) {
+            qIdx = deviceQueues.size();
+            deviceToQueueIdx.insert(dinfo.deviceKey, qIdx);
+            DeviceQueue dq;
+            dq.key = dinfo.deviceKey;
+            dq.rotational = dinfo.rotational;
+            // Pure sequential stream (1 active reader) maximizes throughput on
+            // spinning HDDs (~160 MB/s vs ~20 MB/s under multi-reader thrashing).
+            dq.maxActive = dinfo.rotational ? 1 : 8;
+            deviceQueues.append(std::move(dq));
+        }
+        deviceQueues[qIdx].items.append(idx);
+    }
+
+    int totalDiskSlots = 0;
+    bool hasRotational = false;
+    for (const DeviceQueue &dq : deviceQueues) {
+        totalDiskSlots += dq.maxActive;
+        if (dq.rotational)
+            hasRotational = true;
+    }
+
+    std::mutex schedMutex;
+    std::condition_variable schedCv;
+    int rrCursor = 0;
+
+    auto claimNextWork = [&](int &outIdx, int &outQueueIdx) -> bool {
+        std::unique_lock<std::mutex> lock(schedMutex);
+        while (true) {
+            if (control && control->isCancelled())
+                return false;
+
+            bool anyRemaining = false;
+            const int nQueues = deviceQueues.size();
+            for (int step = 0; step < nQueues; ++step) {
+                const int qi = (rrCursor + step) % nQueues;
+                DeviceQueue &dq = deviceQueues[qi];
+                if (dq.head < dq.items.size()) {
+                    anyRemaining = true;
+                    if (dq.active < dq.maxActive) {
+                        outIdx = dq.items[dq.head++];
+                        ++dq.active;
+                        outQueueIdx = qi;
+                        rrCursor = (qi + 1) % nQueues;
+                        return true;
+                    }
+                }
+            }
+            if (!anyRemaining)
+                return false;
+
+            schedCv.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    };
+
+    auto releaseDiskSlot = [&](int queueIdx) {
+        {
+            std::lock_guard<std::mutex> lock(schedMutex);
+            if (queueIdx >= 0 && queueIdx < deviceQueues.size() && deviceQueues[queueIdx].active > 0)
+                --deviceQueues[queueIdx].active;
+        }
+        schedCv.notify_all();
+    };
+
+    // Dynamic NVIDIA GPU NVDEC slot pool (2 slots per GPU): any worker entering
+    // dense decoding acquires a free GPU immediately so GPUs never sit idle.
+    QMutex gpuPoolMutex;
+    QVector<int> freeGpuSlots;
+    const int gpuCount = static_cast<int>(hw.gpuNames.size());
+    if (useGpu && gpuCount > 0) {
+        const int totalGpuSlots = std::min(6, gpuCount * 2);
+        freeGpuSlots.reserve(totalGpuSlots);
+        for (int s = 0; s < totalGpuSlots; ++s)
+            freeGpuSlots.append(s % gpuCount);
+    }
+
+    FfmpegExtractor::GpuAllocator gpuAlloc;
+    gpuAlloc.acquire = [&]() -> int {
+        QMutexLocker lock(&gpuPoolMutex);
+        if (freeGpuSlots.isEmpty())
+            return -1;
+        const int idx = freeGpuSlots.first();
+        freeGpuSlots.removeFirst();
+        return idx;
+    };
+    gpuAlloc.release = [&](int gpuIdx) {
+        if (gpuIdx < 0)
+            return;
+        QMutexLocker lock(&gpuPoolMutex);
+        freeGpuSlots.append(gpuIdx);
+    };
+
     std::atomic<int> completed{0};
     std::atomic<int> cachedCount{0};
     std::atomic<int> analyzedCount{0};
@@ -240,54 +359,47 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
     QMutex progressMutex;
     QMutex cacheBatchMutex;
     QVector<VideoInfo> pendingCache;
-    pendingCache.reserve(24);
+    pendingCache.reserve(16);
+    QElapsedTimer cacheFlushTimer;
+    cacheFlushTimer.start();
 
     auto enqueueCache = [&](const VideoInfo &info) {
         QVector<VideoInfo> toFlush;
         {
             QMutexLocker lock(&cacheBatchMutex);
             pendingCache.append(info);
-            if (pendingCache.size() >= 16)
+            // Flush every 8 files OR every 5 seconds so HDD scans keep progress persisted.
+            if (pendingCache.size() >= 8 || cacheFlushTimer.elapsed() >= 5000) {
                 toFlush.swap(pendingCache);
+                cacheFlushTimer.restart();
+            }
         }
         if (!toFlush.isEmpty())
             cache.storeBatch(toFlush);
     };
 
-    // Balanced hybrid worker pool: 2 NVDEC slots per GPU + half the CPU cores so
-    // CPU and SATA/NVMe storage are fully utilized without thread oversubscription.
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
     const int cpuCores = hwThreads > 0 ? hwThreads : 4;
-    const int gpuCount = static_cast<int>(hw.gpuNames.size());
-    QVector<int> workerGpuSlots;
-    if (useGpu && gpuCount > 0) {
-        const int gpuWorkers = std::min(4, gpuCount * 2);
-        for (int g = 0; g < gpuWorkers; ++g)
-            workerGpuSlots.append(g % gpuCount);
-        const int cpuWorkers = std::clamp(cpuCores / 2, 2, 4);
-        for (int c = 0; c < cpuWorkers; ++c)
-            workerGpuSlots.append(-1);
-    } else {
-        const int cpuWorkers = std::clamp(cpuCores, 2, 6);
-        for (int c = 0; c < cpuWorkers; ++c)
-            workerGpuSlots.append(-1);
-    }
+    const int maxWorkers = std::clamp(useGpu ? std::min(8, cpuCores) : std::min(6, cpuCores), 2, 8);
+    // Keep at least +1 pipeline worker when scanning HDDs so RAM fpcalc overlaps
+    // cleanly with the next sequential HDD read once the disk slot is released.
+    const int desiredWorkers = std::min(maxWorkers, hasRotational ? (totalDiskSlots + 1) : totalDiskSlots);
+    const int actualWorkers = std::clamp(desiredWorkers, 1, std::max(1, static_cast<int>(workIndices.size())));
 
-    const int actualWorkers = std::min(static_cast<int>(workerGpuSlots.size()), static_cast<int>(workIndices.size()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(actualWorkers));
 
     for (int w = 0; w < actualWorkers; ++w) {
-        const int gpuIndex = workerGpuSlots[w];
-        workers.emplace_back([&, gpuIndex]() {
+        workers.emplace_back([&]() {
             while (true) {
                 if (control && control->waitIfPaused())
                     return;
-                const int wi = nextWork.fetch_add(1, std::memory_order_relaxed);
-                if (wi >= workIndices.size())
+
+                int idx = -1;
+                int queueIdx = -1;
+                if (!claimNextWork(idx, queueIdx))
                     return;
 
-                const int idx = workIndices[wi];
                 const QString &path = files[idx];
                 const qint64 size = fileSizes[idx];
                 const qint64 mtime = fileMtimes[idx];
@@ -308,6 +420,9 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                 }
 
                 bool ok = fromCache;
+                QString ramAudioPcm;
+                bool needFallbackAudio = false;
+
                 if (!fromCache) {
                     if (FfmpegExtractor::probeVideo(path, info, control)) {
                         info.quickHash = preQuick[idx].isEmpty()
@@ -316,24 +431,45 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
                         if (!preFull[idx].isEmpty())
                             info.fullHash = preFull[idx];
                         if (!options.exactOnly) {
-                            if (FfmpegExtractor::extractFrames(path, info.durationSec, gpuIndex,
-                                                               info.frames, control)) {
+                            const bool wantAudio = options.useAudio && info.audioChannels > 0;
+                            if (FfmpegExtractor::extractMediaSinglePass(path, info.durationSec, wantAudio,
+                                                                        gpuAlloc, info.frames, ramAudioPcm,
+                                                                        control)) {
                                 info.effectiveDurationSec =
                                     Fingerprint::computeEffectiveDuration(info.frames, info.durationSec);
-                                if (options.useAudio && info.audioChannels > 0) {
-                                    FfmpegExtractor::extractAudio(path, info.audioSubprints,
-                                                                  info.audioStepSec, control);
-                                }
+                                needFallbackAudio = wantAudio && ramAudioPcm.isEmpty();
                                 ok = true;
                             }
                         } else {
                             ok = true;
                         }
                     }
+                }
 
-                    if (control && control->isCancelled())
-                        return;
+                // Release the physical disk slot BEFORE fingerprinting RAM PCM audio
+                // so a spinning HDD immediately starts reading the next video sequentially.
+                if (!needFallbackAudio)
+                    releaseDiskSlot(queueIdx);
 
+                if (!fromCache && ok && !(control && control->isCancelled())) {
+                    if (!ramAudioPcm.isEmpty()) {
+                        FfmpegExtractor::fingerprintAudioFromPcm11k(ramAudioPcm, info.audioSubprints,
+                                                                    info.audioStepSec, control);
+                    } else if (needFallbackAudio) {
+                        FfmpegExtractor::extractAudio(path, info.audioSubprints, info.audioStepSec, control);
+                        releaseDiskSlot(queueIdx);
+                    }
+                } else {
+                    if (!ramAudioPcm.isEmpty())
+                        QFile::remove(ramAudioPcm);
+                    if (needFallbackAudio)
+                        releaseDiskSlot(queueIdx);
+                }
+
+                if (control && control->isCancelled())
+                    return;
+
+                if (!fromCache) {
                     if (ok) {
                         enqueueCache(info);
                         analyzedCount.fetch_add(1, std::memory_order_relaxed);
@@ -344,7 +480,6 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
 
                 int stepDone = 1;
                 if (ok) {
-                    // Populate byte-identical siblings directly without re-decoding them.
                     const QVector<int> siblings = exactSiblings.value(idx);
                     for (int sib : siblings) {
                         VideoInfo sibInfo = info;
@@ -383,7 +518,6 @@ ScanResult Scanner::scanBlocking(const ScanOptions &options,
     for (auto &t : workers)
         t.join();
 
-    // Flush any remaining cached entries even if cancelled so completed work is preserved.
     if (!pendingCache.isEmpty())
         cache.storeBatch(pendingCache);
 
