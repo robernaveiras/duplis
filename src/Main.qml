@@ -641,6 +641,15 @@ ApplicationWindow {
                                             Material.roundedScale: theme.radius
                                             onToggled: backend.useAi = checked
                                         }
+
+                                        CheckBox {
+                                            text: qsTr("Only compare within same folder")
+                                            checked: backend.sameFolderOnly
+                                            enabled: !backend.scanning
+                                            Material.roundedScale: theme.radius
+                                            Layout.columnSpan: 2
+                                            onToggled: backend.sameFolderOnly = checked
+                                        }
                                     }
 
                                     RowLayout {

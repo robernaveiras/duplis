@@ -602,6 +602,43 @@ private slots:
         QCOMPARE(singlePassAud, directAud);
     }
 
+    void sameFolderOnlyRestrictsMatchesToSameDirectory() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("folderA"));
+        QVERIFY(QDir(dir.path()).mkpath("folderB"));
+
+        const QString a1 = dir.filePath("folderA/clip1.mp4");
+        const QString a2 = dir.filePath("folderA/clip2.mp4");
+        const QString b1 = dir.filePath("folderB/clip3.mp4");
+        QVERIFY(generateBaseVideo(a1, 6, 320, 180, "24"));
+        QVERIFY(QFile::copy(a1, a2));
+        QVERIFY(QFile::copy(a1, b1));
+
+        ScanOptions opts;
+        opts.folders = {dir.path()};
+        opts.minFileSizeBytes = 0;
+        opts.useGpu = false;
+        opts.useAudio = false;
+        opts.useAi = false;
+        opts.cachePath = dir.filePath("cache.db");
+
+        // Cross-folder enabled (default): all 3 copies form one group.
+        opts.sameFolderOnly = false;
+        const ScanResult crossRes = Scanner::scanBlocking(opts);
+        QVERIFY2(crossRes.error.isEmpty(), qPrintable(crossRes.error));
+        QCOMPARE(crossRes.groups.size(), 1);
+        QCOMPARE(crossRes.groups[0].entries.size(), 3);
+
+        // Same-folder only: only folderA's 2 copies group; folderB stays separate.
+        opts.sameFolderOnly = true;
+        const ScanResult sameRes = Scanner::scanBlocking(opts);
+        QVERIFY2(sameRes.error.isEmpty(), qPrintable(sameRes.error));
+        QCOMPARE(sameRes.groups.size(), 1);
+        QCOMPARE(sameRes.groups[0].entries.size(), 2);
+        for (const DuplicateEntry &e : sameRes.groups[0].entries)
+            QVERIFY(e.info.path.contains("/folderA/"));
+    }
+
     void audioFingerprintRescuesHeavilyAlteredVisuals() {
         QTemporaryDir dir;
         const QString orig = dir.filePath("orig_audio.mp4");

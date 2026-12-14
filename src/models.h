@@ -156,6 +156,7 @@ struct ScanOptions {
     qint64 minFileSizeBytes = 100 * 1024;
     int minSimilarityPercent = 78;
     bool exactOnly = false;
+    bool sameFolderOnly = false;
     bool useGpu = true;
     bool useAudio = true;
     bool useAi = true;

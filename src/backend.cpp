@@ -222,6 +222,13 @@ void Backend::setExactOnly(bool value) {
     emit optionsChanged();
 }
 
+void Backend::setSameFolderOnly(bool value) {
+    if (m_sameFolderOnly == value)
+        return;
+    m_sameFolderOnly = value;
+    emit optionsChanged();
+}
+
 void Backend::setUseGpu(bool value) {
     if (m_useGpu == value)
         return;
@@ -330,6 +337,7 @@ void Backend::startScan() {
     opts.minFileSizeBytes = static_cast<qint64>(std::llround(m_minSizeMb * 1024.0 * 1024.0));
     opts.minSimilarityPercent = m_minSimilarity;
     opts.exactOnly = m_exactOnly;
+    opts.sameFolderOnly = m_sameFolderOnly;
     opts.useGpu = m_useGpu;
     opts.useAudio = m_useAudio;
     opts.useAi = m_useAi;

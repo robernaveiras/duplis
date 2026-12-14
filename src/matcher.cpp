@@ -4,6 +4,7 @@
 #include "fingerprint.h"
 #include "scorer.h"
 
+#include <QFileInfo>
 #include <QHash>
 #include <QMutex>
 #include <QSet>
@@ -536,11 +537,11 @@ PairMatch comparePair(const VideoInfo &a, const VideoInfo &b,
     return m;
 }
 
-QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
-                                   const ScanOptions &options,
-                                   AiVerifier *aiVerifier,
-                                   ScanControl *control,
-                                   const ProgressCallback &progress) {
+QVector<DuplicateGroup> findGroupsSingleScope(QVector<VideoInfo> &videos,
+                                              const ScanOptions &options,
+                                              AiVerifier *aiVerifier,
+                                              ScanControl *control,
+                                              const ProgressCallback &progress) {
     const int n = videos.size();
     if (n < 2)
         return {};
@@ -936,6 +937,59 @@ QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
         groups[i].id = i + 1;
 
     return groups;
+}
+
+QVector<DuplicateGroup> findGroups(QVector<VideoInfo> &videos,
+                                   const ScanOptions &options,
+                                   AiVerifier *aiVerifier,
+                                   ScanControl *control,
+                                   const ProgressCallback &progress) {
+    if (!options.sameFolderOnly)
+        return findGroupsSingleScope(videos, options, aiVerifier, control, progress);
+
+    // Partition videos by their immediate parent directory so comparisons, LSH,
+    // and connected components stay strictly inside each folder.
+    QHash<QString, QVector<int>> byFolder;
+    for (int i = 0; i < videos.size(); ++i)
+        byFolder[QFileInfo(videos[i].path).absolutePath()].append(i);
+
+    QVector<QVector<int>> activeBuckets;
+    activeBuckets.reserve(byFolder.size());
+    for (auto it = byFolder.cbegin(); it != byFolder.cend(); ++it) {
+        if (it.value().size() >= 2)
+            activeBuckets.append(it.value());
+    }
+
+    QVector<DuplicateGroup> allGroups;
+    const int totalBuckets = activeBuckets.size();
+    for (int b = 0; b < totalBuckets; ++b) {
+        if (control && control->waitIfPaused())
+            return {};
+
+        const QVector<int> &indices = activeBuckets[b];
+        QVector<VideoInfo> slice;
+        slice.reserve(indices.size());
+        for (int idx : indices)
+            slice.append(videos[idx]);
+
+        QVector<DuplicateGroup> folderGroups =
+            findGroupsSingleScope(slice, options, aiVerifier, control, {});
+        for (DuplicateGroup &g : folderGroups)
+            allGroups.append(std::move(g));
+
+        if (progress)
+            progress(b + 1, totalBuckets);
+    }
+
+    std::sort(allGroups.begin(), allGroups.end(), [](const DuplicateGroup &a, const DuplicateGroup &b) {
+        if (a.reclaimableBytes != b.reclaimableBytes)
+            return a.reclaimableBytes > b.reclaimableBytes;
+        return a.maxSimilarity > b.maxSimilarity;
+    });
+    for (int i = 0; i < allGroups.size(); ++i)
+        allGroups[i].id = i + 1;
+
+    return allGroups;
 }
 
 }  // namespace Matcher

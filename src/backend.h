@@ -30,6 +30,7 @@ class Backend : public QObject {
     Q_PROPERTY(int minSimilarity READ minSimilarity WRITE setMinSimilarity NOTIFY optionsChanged)
     Q_PROPERTY(double minSizeMb READ minSizeMb WRITE setMinSizeMb NOTIFY optionsChanged)
     Q_PROPERTY(bool exactOnly READ exactOnly WRITE setExactOnly NOTIFY optionsChanged)
+    Q_PROPERTY(bool sameFolderOnly READ sameFolderOnly WRITE setSameFolderOnly NOTIFY optionsChanged)
     Q_PROPERTY(bool useGpu READ useGpu WRITE setUseGpu NOTIFY optionsChanged)
     Q_PROPERTY(bool useAudio READ useAudio WRITE setUseAudio NOTIFY optionsChanged)
     Q_PROPERTY(bool useAi READ useAi WRITE setUseAi NOTIFY optionsChanged)
@@ -92,6 +93,8 @@ public:
     void setMinSizeMb(double value);
     bool exactOnly() const { return m_exactOnly; }
     void setExactOnly(bool value);
+    bool sameFolderOnly() const { return m_sameFolderOnly; }
+    void setSameFolderOnly(bool value);
     bool useGpu() const { return m_useGpu; }
     void setUseGpu(bool value);
     bool useAudio() const { return m_useAudio; }
@@ -217,6 +220,7 @@ private:
     int m_minSimilarity = 78;
     double m_minSizeMb = 0.1;
     bool m_exactOnly = false;
+    bool m_sameFolderOnly = false;
     bool m_useGpu = true;
     bool m_useAudio = true;
     bool m_useAi = true;

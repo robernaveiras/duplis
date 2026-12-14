@@ -30,6 +30,7 @@ void printUsage(QTextStream &out) {
         << "  --min-similarity <50..100>            Minimum match percentage (default: 78)\n"
         << "  --min-size-kb <N>                     Minimum file size in KB (default: 100)\n"
         << "  --exact-only                          Only match byte-identical files\n"
+        << "  --same-folder-only                    Only match duplicates inside the same folder\n"
         << "  --no-gpu                              Disable CUDA NVDEC hardware decoding\n"
         << "  --no-audio                            Disable audio fingerprint matching\n"
         << "  --no-ai                               Disable local ONNX AI verifier\n"
@@ -73,6 +74,8 @@ int runScan(const QStringList &args) {
             jsonOutput = true;
         } else if (arg == QStringLiteral("--exact-only")) {
             opts.exactOnly = true;
+        } else if (arg == QStringLiteral("--same-folder-only")) {
+            opts.sameFolderOnly = true;
         } else if (arg == QStringLiteral("--no-gpu")) {
             opts.useGpu = false;
         } else if (arg == QStringLiteral("--no-audio")) {

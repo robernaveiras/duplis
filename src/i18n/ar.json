@@ -124,6 +124,7 @@
   "No files selected for deletion": "لم يتم تحديد أي ملفات للحذف",
   "Offset": "مزاح",
   "Offset %1": "إزاحة %1",
+  "Only compare within same folder": "المقارنة داخل نفس المجلد فقط",
   "Open externally": "فتح خارجياً",
   "Open focused video externally": "فتح الفيديو المحدد خارجياً",
   "Partial": "جزئي",
