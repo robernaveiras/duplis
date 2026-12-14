@@ -364,6 +364,8 @@ ApplicationWindow {
                                     Button {
                                         text: "−"
                                         flat: true
+                                        leftPadding: 6
+                                        rightPadding: 6
                                         implicitWidth: 32
                                         enabled: backend.uiScale > 0.71
                                         Material.roundedScale: theme.radius
@@ -375,6 +377,8 @@ ApplicationWindow {
                                     Button {
                                         text: Math.round(backend.uiScale * 100) + "%"
                                         flat: true
+                                        leftPadding: 6
+                                        rightPadding: 6
                                         implicitWidth: 54
                                         Material.roundedScale: theme.radius
                                         ToolTip.visible: hovered
@@ -385,6 +389,8 @@ ApplicationWindow {
                                     Button {
                                         text: "+"
                                         flat: true
+                                        leftPadding: 6
+                                        rightPadding: 6
                                         implicitWidth: 32
                                         enabled: backend.uiScale < 1.49
                                         Material.roundedScale: theme.radius
@@ -871,6 +877,8 @@ ApplicationWindow {
                                     Button {
                                         text: "−"
                                         flat: true
+                                        leftPadding: 6
+                                        rightPadding: 6
                                         implicitWidth: 30
                                         enabled: backend.uiScale > 0.71
                                         Material.roundedScale: theme.radius
@@ -882,7 +890,9 @@ ApplicationWindow {
                                     Button {
                                         text: Math.round(backend.uiScale * 100) + "%"
                                         flat: true
-                                        implicitWidth: 50
+                                        leftPadding: 6
+                                        rightPadding: 6
+                                        implicitWidth: 52
                                         Material.roundedScale: theme.radius
                                         ToolTip.visible: hovered
                                         ToolTip.text: qsTr("Reset zoom (Ctrl+0)")
@@ -892,6 +902,8 @@ ApplicationWindow {
                                     Button {
                                         text: "+"
                                         flat: true
+                                        leftPadding: 6
+                                        rightPadding: 6
                                         implicitWidth: 30
                                         enabled: backend.uiScale < 1.49
                                         Material.roundedScale: theme.radius
